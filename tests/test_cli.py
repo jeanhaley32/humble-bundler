@@ -37,3 +37,8 @@ def test_new_flags_default_off():
     args = parse_args(["-l", "p", "-c", "c", "--torrents", "--delay", "2.5"])
     assert args.torrents is True
     assert args.delay == 2.5
+
+
+def test_strict_checksums_flag():
+    assert parse_args(["-l", "p", "-c", "c"]).strict_checksums is False
+    assert parse_args(["-l", "p", "-c", "c", "--strict-checksums"]).strict_checksums

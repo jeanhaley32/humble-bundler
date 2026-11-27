@@ -169,11 +169,12 @@ class FakeSite(BaseAdapter):
         self.post_bodies = []
         self.cdn_overrides = {}  # file name -> (status, body)
         self.omit_from_batch = set()
+        self.fail_next_posts = 0  # answer "not accepted" this many times
 
     def close(self):
         pass
 
-    def respond(self, request, status, body, content_type="text/html"):
+    def respond(self, request, status, body, content_type="text/html", headers=None):
         if isinstance(body, str):
             body = body.encode()
         r = requests.Response()
@@ -183,6 +184,8 @@ class FakeSite(BaseAdapter):
         r.headers = CaseInsensitiveDict(
             {"Content-Type": content_type, "Content-Length": str(len(body))}
         )
+        if headers:
+            r.headers.update(headers)
         r.url = request.url
         r.request = request
         r.encoding = "utf-8"
@@ -221,8 +224,8 @@ class FakeSite(BaseAdapter):
     def serve_cdn(self, request, url):
         name = url[len(self.CDN) :].split("?")[0]
         if name in self.cdn_overrides:
-            status, body = self.cdn_overrides[name]
-            return self.respond(request, status, body)
+            status, body, *headers = self.cdn_overrides[name]
+            return self.respond(request, status, body, headers=(headers or [None])[0])
         if name in self.files:
             return self.respond(
                 request, 200, self.files[name], "application/octet-stream"
@@ -238,6 +241,9 @@ class FakeSite(BaseAdapter):
             return self.respond(request, 404, "Server action not found.")
         ids = json.loads(request.body)[0]
         self.post_bodies.append(ids)
+        if self.fail_next_posts > 0:
+            self.fail_next_posts -= 1
+            return self.respond(request, 200, '1:{"ok":false}\n', "text/x-component")
         machines = {}
         for item_id in ids:
             if len(ids) > 1 and item_id in self.omit_from_batch:

@@ -72,6 +72,18 @@ def parse_cookie_string(raw):
     return pairs
 
 
+def _plain_md5_etag(etag):
+    """The md5 an ETag carries, or None. Multipart uploads get an etag like
+    "<md5>-<parts>" which is not the md5 of the file."""
+    if not etag:
+        return None
+    etag = etag.strip()
+    if etag[:2].upper() == "W/":
+        etag = etag[2:]
+    etag = etag.strip('"').lower()
+    return etag if re.fullmatch(r"[0-9a-f]{32}", etag) else None
+
+
 def _humble_cookie(name, value):
     return requests.cookies.create_cookie(
         name=name,
@@ -99,6 +111,7 @@ class DownloadLibrary:
         delay=1.0,
         retries=3,
         retry_backoff=2.0,
+        strict_checksums=False,
     ):
         self.library_path = library_path
         self.progress_bar = progress_bar
@@ -121,6 +134,7 @@ class DownloadLibrary:
         self.delay = delay
         self.retries = max(1, retries)
         self.retry_backoff = retry_backoff
+        self.strict_checksums = strict_checksums
 
         self._last_request = None
         self._action_id = None
@@ -359,6 +373,16 @@ class DownloadLibrary:
             raise SignedUrlError("Signed url response has no signedUrls")
         return data["signedUrls"]
 
+    def _call_signed_urls_action_with_retry(self, action_id, bundle_url, ids):
+        """The action sometimes answers "not accepted" once and then works, so
+        try the same action id one more time before giving up on it."""
+        try:
+            return self._call_signed_urls_action(action_id, bundle_url, ids)
+        except (SignedUrlError, requests.RequestException) as e:
+            logger.info("Signed url request failed ({}), trying again".format(e))
+            self._sleep_before_retry(0)
+            return self._call_signed_urls_action(action_id, bundle_url, ids)
+
     def _get_signed_urls(self, bundle_id, bundle_html, entitlement_ids):
         """Return {downloadKey: {filename: signed_url}} for the entitlements."""
         bundle_url = "{}/home/library/{}".format(BASE_URL, bundle_id)
@@ -366,7 +390,7 @@ class DownloadLibrary:
             self._action_id = self._discover_action_id(bundle_html, bundle_url)
 
         try:
-            by_machine = self._call_signed_urls_action(
+            by_machine = self._call_signed_urls_action_with_retry(
                 self._action_id, bundle_url, entitlement_ids
             )
         except (SignedUrlError, requests.RequestException):
@@ -379,7 +403,7 @@ class DownloadLibrary:
             self._action_id = self._discover_action_id(bundle_html, bundle_url)
             if self._action_id == old_id:
                 raise
-            by_machine = self._call_signed_urls_action(
+            by_machine = self._call_signed_urls_action_with_retry(
                 self._action_id, bundle_url, entitlement_ids
             )
 
@@ -491,8 +515,13 @@ class DownloadLibrary:
             if self.update is not True:
                 return False, False
             for algorithm in ("md5", "sha1"):
-                if wanted[algorithm] and cache_info.get(algorithm):
-                    if wanted[algorithm] == cache_info[algorithm]:
+                # The catalog checksum seen at download time, which can differ
+                # from the checksum of the file when Humble's catalog is stale
+                recorded = cache_info.get("catalog_" + algorithm) or cache_info.get(
+                    algorithm
+                )
+                if wanted[algorithm] and recorded:
+                    if wanted[algorithm].lower() == recorded.lower():
                         return False, False
                     return True, True
             # Nothing to compare, so there is no sign it was updated
@@ -504,7 +533,9 @@ class DownloadLibrary:
             return False, False
         return True, False
 
-    def _file_info(self, wanted, last_modified=None):
+    def _file_info(self, wanted, last_modified=None, actual=None):
+        """What the cache records about a file. `md5`/`sha1` are those of the
+        file on disk when known, `catalog_*` are what Humble listed for it."""
         file_info = {
             "url_last_modified": last_modified
             or datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -514,6 +545,10 @@ class DownloadLibrary:
         for algorithm in ("md5", "sha1"):
             if wanted[algorithm]:
                 file_info[algorithm] = wanted[algorithm]
+                if actual:
+                    file_info["catalog_" + algorithm] = wanted[algorithm]
+            if actual and actual.get(algorithm):
+                file_info[algorithm] = actual[algorithm]
         return file_info
 
     def _process_bundle(self, bundle_id):
@@ -601,10 +636,10 @@ class DownloadLibrary:
         part_file = local_file + ".part"
 
         logger.info("Downloading: {local_filename}".format(local_filename=local_file))
-        last_modified = None
+        result = None
         for attempt in range(self.retries):
             try:
-                last_modified = self._download_file(url, part_file, wanted)
+                result = self._download_file(url, part_file, wanted)
                 break
             except (Exception, KeyboardInterrupt) as e:
                 if self.progress_bar:
@@ -630,7 +665,8 @@ class DownloadLibrary:
         if self.progress_bar:
             print()
         self._update_cache_data(
-            wanted["cache_key"], self._file_info(wanted, last_modified)
+            wanted["cache_key"],
+            self._file_info(wanted, result["last_modified"], result),
         )
         return True
 
@@ -641,22 +677,30 @@ class DownloadLibrary:
             pass
 
     def _download_file(self, url, part_file, wanted):
-        """Download url to part_file (never sending Humble cookies), verify
-        the checksum when one is known and return the Last-Modified value."""
+        """Download url to part_file (never sending Humble cookies).
+
+        The transfer is verified against the response itself: the
+        Content-Length and, when it is a plain md5, the ETag. Humble's catalog
+        checksums and sizes are only compared afterwards, since they are stale
+        for files that were re-uploaded. Returns the md5, sha1 and size of what
+        was written and the Last-Modified value.
+        """
         self._polite_wait()
-        verify_with = next((a for a in ("md5", "sha1") if wanted[a]), None)
-        digest = hashlib.new(verify_with) if verify_with else None
+        digests = {"md5": hashlib.md5(), "sha1": hashlib.sha1()}
 
         with self.public_session.get(url, stream=True, timeout=60) as product_r:
             product_r.raise_for_status()
             total_length = product_r.headers.get("content-length")
             total_length = int(total_length) if total_length else None
+            # With a content-encoding the length is of the encoded body
+            if product_r.headers.get("content-encoding"):
+                total_length = None
             dl = 0
             with open(part_file, "wb") as outfile:
                 for data in product_r.iter_content(chunk_size=65536):
                     dl += len(data)
                     outfile.write(data)
-                    if digest:
+                    for digest in digests.values():
                         digest.update(data)
                     self._show_progress(dl, total_length)
 
@@ -664,9 +708,49 @@ class DownloadLibrary:
                 raise ValueError("Download did not complete")
             if total_length is not None and dl > total_length:
                 logger.warning("Downloaded more content than expected")
-            if digest and digest.hexdigest().lower() != wanted[verify_with].lower():
-                raise ValueError("{} checksum mismatch".format(verify_with))
-            return product_r.headers.get("Last-Modified")
+
+            actual = {a: d.hexdigest() for a, d in digests.items()}
+            actual["size"] = dl
+            etag = _plain_md5_etag(product_r.headers.get("ETag"))
+            if (
+                etag
+                and not product_r.headers.get("content-encoding")
+                and etag != actual["md5"]
+            ):
+                raise ValueError(
+                    "Transfer corrupted, md5 {} does not match the ETag {}".format(
+                        actual["md5"], etag
+                    )
+                )
+            actual["last_modified"] = product_r.headers.get("Last-Modified")
+
+        self._compare_with_catalog(wanted, actual)
+        return actual
+
+    def _compare_with_catalog(self, wanted, actual):
+        mismatches = []
+        for algorithm in ("md5", "sha1"):
+            if wanted[algorithm] and wanted[algorithm].lower() != actual[algorithm]:
+                mismatches.append(
+                    "{} (catalog {}, file {})".format(
+                        algorithm, wanted[algorithm], actual[algorithm]
+                    )
+                )
+        if isinstance(wanted["size"], int) and wanted["size"] != actual["size"]:
+            mismatches.append(
+                "size (catalog {}, file {})".format(wanted["size"], actual["size"])
+            )
+        if not mismatches:
+            return
+        message = "{} differs from Humble's catalog: {}".format(
+            wanted["filename"], ", ".join(mismatches)
+        )
+        if self.strict_checksums:
+            raise ValueError("checksum mismatch, " + message)
+        logger.warning(
+            message + ". The download completed, so the file is kept; "
+            "the catalog is probably stale"
+        )
 
     def _show_progress(self, dl, total_length):
         if not self.progress_bar:

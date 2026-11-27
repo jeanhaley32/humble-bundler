@@ -105,6 +105,15 @@ def parse_args(args):
         help="Also download the .torrent files (skipped by default)",
     )
     parser.add_argument(
+        "--strict-checksums",
+        action="store_true",
+        help=(
+            "Fail a download when its md5/sha1/size differs from Humble's catalog. "
+            "By default that is only a warning, since the catalog is stale for "
+            "some re-uploaded files"
+        ),
+    )
+    parser.add_argument(
         "--delay",
         type=float,
         default=1.0,
@@ -140,4 +149,5 @@ def _run(cli_args, DownloadLibrary):
         update=cli_args.update,
         torrents=cli_args.torrents,
         delay=cli_args.delay,
+        strict_checksums=cli_args.strict_checksums,
     ).start()

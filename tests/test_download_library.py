@@ -304,7 +304,7 @@ def test_ext_include_and_exclude(tmp_path, site):
 def test_checksum_mismatch_is_not_kept_or_cached(tmp_path, site, caplog):
     site.cdn_overrides["album.mp3"] = (200, b"corrupted")
     with caplog.at_level(logging.ERROR):
-        run(new_dl(tmp_path, retries=2), site)
+        run(new_dl(tmp_path, retries=2, strict_checksums=True), site)
 
     names = lib_files(tmp_path)
     assert not [f for f in names if "album" in f]
@@ -448,7 +448,8 @@ def test_stale_action_id_is_rediscovered_once(tmp_path, site):
         tmp_path
     )
     used = [r.headers["Next-Action"] for r in site.requests if r.method == "POST"]
-    assert used == [fakes.STALE_ACTION_ID, new_id, new_id]
+    # The stale id is tried twice (plain retry) before looking for a new one
+    assert used == [fakes.STALE_ACTION_ID, fakes.STALE_ACTION_ID, new_id, new_id]
 
 
 def test_action_that_keeps_failing_gives_up_after_one_rediscovery(tmp_path, site):
@@ -459,9 +460,9 @@ def test_action_that_keeps_failing_gives_up_after_one_rediscovery(tmp_path, site
 
     assert lib_files(tmp_path) == []  # nothing downloaded, nothing crashed
     posts = [r for r in site.requests if r.method == "POST"]
-    # One try per bundle. Only the first failure triggers a rediscovery, which
-    # finds the same id again, so there is nothing new to retry with.
-    assert len(posts) == 2
+    # Each bundle gets a plain retry. Only the first failure triggers a
+    # rediscovery, which finds the same id again, so nothing new to retry with.
+    assert len(posts) == 4
     chunk_fetches = [r for r in site.requests if "/_next/static/" in r.url]
     assert len(chunk_fetches) == 4  # two chunks, discovered twice
 
@@ -535,3 +536,152 @@ def test_file_name_cannot_escape_the_folder(tmp_path):
     assert dl._file_name("dir/x.pdf?sig=1") == "x.pdf"
     assert dl._file_name("..") is None
     assert download_library.BASE_URL.startswith("https://www.humblebundle.com")
+
+
+###
+# Signed url retry
+###
+def test_not_accepted_signed_url_request_is_retried_with_the_same_action_id(
+    tmp_path, site
+):
+    site.fail_next_posts = 1
+    run(new_dl(tmp_path), site)
+
+    posts = [r for r in site.requests if r.method == "POST"]
+    assert [r.headers["Next-Action"] for r in posts] == [fakes.ACTION_ID] * 3
+    assert len(lib_files(tmp_path)) == 5
+    # No rediscovery: the two chunks were only fetched for the first discovery
+    assert len([r for r in site.requests if "/_next/static/" in r.url]) == 2
+
+
+###
+# Checksums and transfer integrity
+###
+STALE_BODY = b"re-uploaded epub bytes" * 30
+
+
+def stale_book(site):
+    """The CDN serves a file that is not what the catalog describes."""
+    site.cdn_overrides["book-one.epub"] = (200, STALE_BODY)
+
+
+def test_catalog_mismatch_warns_but_keeps_the_file(tmp_path, site, caplog):
+    stale_book(site)
+    with caplog.at_level(logging.WARNING):
+        run(new_dl(tmp_path), site)
+
+    path = tmp_path / "lib" / "Synthetic - Bundle A" / "Book One" / "book-one.epub"
+    assert path.read_bytes() == STALE_BODY
+    assert "differs from Humble's catalog" in caplog.text
+    assert "md5" in caplog.text and "size" in caplog.text
+    # No retry for a catalog mismatch
+    assert len([r for r in site.cdn_requests() if "book-one.epub" in r.url]) == 1
+
+
+def test_catalog_mismatch_caches_the_actual_md5(tmp_path, site):
+    stale_book(site)
+    run(new_dl(tmp_path), site)
+
+    cache = json.loads((tmp_path / "lib" / ".cache.json").read_text())
+    entry = cache[ITEM_A1 + ":book-one.epub"]
+    assert entry["md5"] == fakes.sha(STALE_BODY)
+    assert entry["sha1"] == fakes.sha(STALE_BODY, "sha1")
+    assert entry["catalog_md5"] == fakes.sha(EPUB)
+
+
+def test_update_does_not_redownload_a_file_with_a_stale_catalog(tmp_path, site):
+    stale_book(site)
+    run(new_dl(tmp_path), site)
+    before = len([r for r in site.cdn_requests() if "book-one.epub" in r.url])
+
+    run(new_dl(tmp_path, update=True), site)
+    after = len([r for r in site.cdn_requests() if "book-one.epub" in r.url])
+    assert after == before
+
+
+def test_update_redownloads_when_the_catalog_changes_after_a_stale_download(
+    tmp_path, site
+):
+    stale_book(site)
+    run(new_dl(tmp_path), site)
+
+    newer = EPUB + b" third upload"
+    site.cdn_overrides.pop("book-one.epub")
+    site.files["book-one.epub"] = newer
+    site.bundles[BUNDLE_A] = fakes.bundle_html(
+        BUNDLE_A,
+        "Synthetic: Bundle A",
+        [
+            fakes.make_item(
+                ITEM_A1,
+                "Book One",
+                "ebook",
+                "book_one_ebook",
+                {"book-one.pdf": PDF, "book-one.epub": newer},
+            ),
+            fakes.make_item(
+                ITEM_A2, "Album", "audio", "album_audio", {"album.mp3": MP3}
+            ),
+        ],
+        chunk_paths=("/_next/static/chunks/b.js",),
+    )
+    run(new_dl(tmp_path, update=True), site)
+
+    folder = tmp_path / "lib" / "Synthetic - Bundle A" / "Book One"
+    assert (folder / "book-one.epub").read_bytes() == newer
+    old = [n for n in os.listdir(folder) if n.startswith("book-one_")]
+    assert len(old) == 1 and (folder / old[0]).read_bytes() == STALE_BODY
+
+
+def test_strict_checksums_restores_failure_on_catalog_mismatch(tmp_path, site, caplog):
+    stale_book(site)
+    with caplog.at_level(logging.ERROR):
+        run(new_dl(tmp_path, strict_checksums=True, retries=2), site)
+
+    assert not [f for f in lib_files(tmp_path) if "book-one.epub" in f]
+    assert "checksum mismatch" in caplog.text
+    assert len([r for r in site.cdn_requests() if "book-one.epub" in r.url]) == 2
+    cache = json.loads((tmp_path / "lib" / ".cache.json").read_text())
+    assert ITEM_A1 + ":book-one.epub" not in cache
+
+
+def test_etag_that_is_a_plain_md5_must_match_the_transfer(tmp_path, site, caplog):
+    wrong = '"{}"'.format("0" * 32)
+    site.cdn_overrides["book-one.epub"] = (200, EPUB, {"ETag": wrong})
+    with caplog.at_level(logging.ERROR):
+        run(new_dl(tmp_path, retries=2), site)
+
+    assert not [f for f in lib_files(tmp_path) if "book-one.epub" in f]
+    assert "ETag" in caplog.text
+    assert len([r for r in site.cdn_requests() if "book-one.epub" in r.url]) == 2
+
+
+def test_matching_etag_is_accepted_even_when_the_catalog_is_stale(tmp_path, site):
+    etag = '"{}"'.format(fakes.sha(STALE_BODY))
+    site.cdn_overrides["book-one.epub"] = (200, STALE_BODY, {"ETag": etag})
+    run(new_dl(tmp_path), site)
+    assert [f for f in lib_files(tmp_path) if "book-one.epub" in f]
+
+
+def test_multipart_etag_is_not_treated_as_an_md5(tmp_path, site):
+    site.cdn_overrides["book-one.epub"] = (
+        200,
+        EPUB,
+        {"ETag": '"{}-12"'.format("a" * 32)},
+    )
+    run(new_dl(tmp_path), site)
+    assert [f for f in lib_files(tmp_path) if "book-one.epub" in f]
+
+
+def test_truncated_transfer_fails_against_content_length(tmp_path, site, caplog):
+    site.cdn_overrides["book-one.epub"] = (
+        200,
+        EPUB[:100],
+        {"Content-Length": str(len(EPUB))},
+    )
+    with caplog.at_level(logging.ERROR):
+        run(new_dl(tmp_path, retries=2), site)
+
+    assert not [f for f in lib_files(tmp_path) if "book-one.epub" in f]
+    assert "did not complete" in caplog.text
+    assert len([r for r in site.cdn_requests() if "book-one.epub" in r.url]) == 2

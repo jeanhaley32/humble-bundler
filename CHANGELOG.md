@@ -12,7 +12,12 @@ and the `_simpleauth_sess` cookie no longer exist, so this is a breaking release
 - The library and bundle pages are read from the Next.js (RSC) data embedded in the pages
 - Download links come from the site's `getSignedUrlsForEntitlements` server action, one request per bundle.
   Its id changes with each site deploy so it is found from the site's JS and looked up again once if it stops working
-- Downloads are written to a `.part` file and renamed once complete, and checked against the md5 (or sha1) Humble publishes
+- Downloads are written to a `.part` file and renamed once complete. The transfer is verified against the response's
+  Content-Length and, when it is a plain md5, its ETag
+- Humble's catalog md5/sha1/size is stale for some re-uploaded files, so a difference from the catalog is only a
+  warning and the file is kept. The md5/sha1 of the file on disk is recorded in `.cache.json`, and `--update` compares
+  the catalog value with the one seen at download time. `--strict-checksums` makes a catalog mismatch fail the download
+- A signed url request that is not accepted is retried once with the same action id before the action id is looked up again
 - Retries for network errors and 429/5xx, and `--delay` between requests
 - Torrent files are skipped unless `--torrents` is given
 - `-k/--keys` now takes the bundle id from the bundle's library url

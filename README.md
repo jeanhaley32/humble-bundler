@@ -17,7 +17,7 @@ After that it will only download the content that has been updated or is missing
 - optional progress bar for each item downloaded _(`--progress` flag)_
 - optional filter by file types using an include _or_ exclude list _(`--include/--exclude` flag)_
 - optional filter by platform types like video, ebook, etc... _(`--platform` flag)_
-- downloads are checked against the md5/sha1 Humble publishes, torrents are skipped unless asked for _(`--torrents` flag)_
+- downloads are verified against the server's Content-Length/ETag (and compared with Humble's published md5/sha1, see `--strict-checksums`), torrents are skipped unless asked for _(`--torrents` flag)_
 
 
 ## Install
@@ -80,6 +80,8 @@ This directory structure will be used:
 - Download select bundles by using the `-k` or `--keys` flag.
   Find the key by opening the bundle in your library, it is the last part of the url:
   `https://www.humblebundle.com/home/library/<key>`.
+- Humble's published md5/sha1/size are stale for some re-uploaded files. A difference is logged as a warning and the file
+  is kept; add `--strict-checksums` to fail those downloads instead.
 - Requests are spaced out by `--delay` seconds (default 1) to be gentle on Humble's servers.
 - `--update` compares the checksum Humble publishes with the one recorded when the file was downloaded.
   If it changed, the old file is renamed with a date and the new one is downloaded.
