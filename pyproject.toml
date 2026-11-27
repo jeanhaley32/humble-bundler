@@ -7,8 +7,8 @@ license = "MIT"
 readme = "README.md"
 
 [tool.poetry.urls]
-homepage = "https://github.com/xtream1101/humblebundle-downloader"
-repository = "https://github.com/xtream1101/humblebundle-downloader"
+homepage = "https://github.com/jeanhaley32/humble-bundler"
+repository = "https://github.com/jeanhaley32/humble-bundler"
 
 [tool.poetry.scripts]
 hbd = "humblebundle_downloader.cli:cli"
