@@ -1,6 +1,27 @@
 # Change log
 
 
+## 0.5.0
+
+Support the rebuilt Humble Bundle site. The old API (`/api/v1/order`, `/api/v1/user/download/sign`)
+and the `_simpleauth_sess` cookie no longer exist, so this is a breaking release.
+
+- Login is now the `ory_session_*` cookie: `-s 'ory_session_xxxx=VALUE'` (the full `name=value`), or `--cookie-file`
+  with a Netscape file or a raw cookie string. Cookies are scoped to `humblebundle.com` and are never sent to the CDN.
+  A logged out session is detected and reported
+- The library and bundle pages are read from the Next.js (RSC) data embedded in the pages
+- Download links come from the site's `getSignedUrlsForEntitlements` server action, one request per bundle.
+  Its id changes with each site deploy so it is found from the site's JS and looked up again once if it stops working
+- Downloads are written to a `.part` file and renamed once complete, and checked against the md5 (or sha1) Humble publishes
+- Retries for network errors and 429/5xx, and `--delay` between requests
+- Torrent files are skipped unless `--torrents` is given
+- `-k/--keys` now takes the bundle id from the bundle's library url
+- `.cache.json` keys changed (they now use the item id). Files already on disk with a matching checksum are
+  recognised and not downloaded again. `--update` now compares checksums instead of `Last-Modified`
+- Removed: Humble Trove and asm.js game downloads (`--trove` is still accepted and does nothing)
+- Tests were rewritten around synthetic fixtures with all HTTP mocked
+
+
 ## 0.4.3
 
 - Added support for asm games ([#75](https://github.com/xtream1101/humblebundle-downloader/pull/75))

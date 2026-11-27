@@ -26,13 +26,19 @@ def parse_args(args):
         "-c",
         "--cookie-file",
         type=str,
-        help="Location of the cookies file",
+        help=(
+            "Location of the cookies file. Either a Netscape cookie file or a "
+            "text file holding a raw 'name=value; name2=value2' cookie string"
+        ),
     )
     cookie.add_argument(
         "-s",
         "--session-auth",
         type=str,
-        help="Value of the cookie _simpleauth_sess. WRAP IN QUOTES",
+        help=(
+            "The full ory_session cookie as name=value, "
+            "Ex: -s 'ory_session_xxxx=VALUE'. WRAP IN QUOTES"
+        ),
     )
     parser.add_argument(
         "-l",
@@ -45,7 +51,7 @@ def parse_args(args):
         "-t",
         "--trove",
         action="store_true",
-        help="Only check and download Humble Trove content",
+        help="Humble Trove (not supported since the site was rebuilt)",
     )
     parser.add_argument(
         "-u",
@@ -89,9 +95,20 @@ def parse_args(args):
         type=str,
         nargs="*",
         help=(
-            "The purchase download key. Find in the url on the "
-            "products/bundle download page. Can set multiple"
+            "The bundle id. Find it in the url of the bundle's page, "
+            "humblebundle.com/home/library/<id>. Can set multiple"
         ),
+    )
+    parser.add_argument(
+        "--torrents",
+        action="store_true",
+        help="Also download the .torrent files (skipped by default)",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=1.0,
+        help="Seconds to wait between requests (default: 1.0)",
     )
 
     return parser.parse_args(args)
@@ -100,8 +117,16 @@ def parse_args(args):
 def cli():
     cli_args = parse_args(sys.argv[1:])
 
-    from .download_library import DownloadLibrary
+    from .download_library import AuthenticationError, DownloadLibrary
 
+    try:
+        _run(cli_args, DownloadLibrary)
+    except AuthenticationError as e:
+        logger.critical(str(e))
+        sys.exit(1)
+
+
+def _run(cli_args, DownloadLibrary):
     DownloadLibrary(
         cli_args.library_path,
         cookie_path=cli_args.cookie_file,
@@ -113,4 +138,6 @@ def cli():
         purchase_keys=cli_args.keys,
         trove=cli_args.trove,
         update=cli_args.update,
+        torrents=cli_args.torrents,
+        delay=cli_args.delay,
     ).start()

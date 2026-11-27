@@ -1,14 +1,38 @@
 import os
+import re
 import sys
 import json
 import time
-import parsel
+import hashlib
 import logging
 import datetime
 import requests
 import http.cookiejar
+from urllib.parse import urljoin
+
+from . import rsc
 
 logger = logging.getLogger(__name__)
+
+BASE_URL = "https://www.humblebundle.com"
+HUMBLE_DOMAIN = "humblebundle.com"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0 "
+    "humblebundle-downloader"
+)
+SIGNED_URLS_ACTION = "getSignedUrlsForEntitlements"
+# Safety net for the defensive library pagination
+MAX_LIBRARY_PAGES = 50
+RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+CACHE_DATE_FORMAT = "%a, %d %b %Y %H:%M:%S %Z"
+
+
+class AuthenticationError(Exception):
+    """The cookies are missing, malformed, or the session is not logged in"""
+
+
+class SignedUrlError(Exception):
+    """The signed url server action failed or returned something unexpected"""
 
 
 def _clean_name(dirty_str):
@@ -19,6 +43,43 @@ def _clean_name(dirty_str):
             clean.append(c)
 
     return "".join(clean).strip().rstrip(".")
+
+
+def _is_humble_domain(domain):
+    domain = domain.lstrip(".").lower()
+    return domain == HUMBLE_DOMAIN or domain.endswith("." + HUMBLE_DOMAIN)
+
+
+def parse_cookie_string(raw):
+    """Parse a raw cookie string like "name=value; name2=value2" into a list
+    of (name, value) pairs. A leading "Cookie:" header name is tolerated."""
+    raw = raw.strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw[len("cookie:") :]
+    pairs = []
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, value = part.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise AuthenticationError(
+                "Cookie '{}' is not in the form name=value. Pass the full "
+                "ory_session cookie, e.g. 'ory_session_xxxx=VALUE'".format(name or part)
+            )
+        pairs.append((name, value.strip()))
+    return pairs
+
+
+def _humble_cookie(name, value):
+    return requests.cookies.create_cookie(
+        name=name,
+        value=value,
+        domain="." + HUMBLE_DOMAIN,
+        path="/",
+        secure=True,
+    )
 
 
 class DownloadLibrary:
@@ -34,6 +95,10 @@ class DownloadLibrary:
         purchase_keys=None,
         trove=False,
         update=False,
+        torrents=False,
+        delay=1.0,
+        retries=3,
+        retry_backoff=2.0,
     ):
         self.library_path = library_path
         self.progress_bar = progress_bar
@@ -52,544 +117,593 @@ class DownloadLibrary:
         self.purchase_keys = purchase_keys
         self.trove = trove
         self.update = update
+        self.torrents = torrents
+        self.delay = delay
+        self.retries = max(1, retries)
+        self.retry_backoff = retry_backoff
 
+        self._last_request = None
+        self._action_id = None
+        self._rediscovered = False
+
+        # The cookies live in this session's jar and are scoped to
+        # humblebundle.com, so they are only sent there.
         self.session = requests.Session()
+        self.session.headers["User-Agent"] = USER_AGENT
+        # Everything that is not the Humble site itself (the signed cdn urls,
+        # the static JS chunks) goes through a session that has no cookies.
+        self.public_session = requests.Session()
+        self.public_session.headers["User-Agent"] = USER_AGENT
+
         if cookie_path:
-            try:
-                cookie_jar = http.cookiejar.MozillaCookieJar(cookie_path)
-                cookie_jar.load()
-                self.session.cookies = cookie_jar
-            except http.cookiejar.LoadError:
-                # Still support the original cookie method
-                with open(cookie_path, "r") as f:
-                    self.session.headers.update({"cookie": f.read().strip()})
+            self._load_cookie_file(cookie_path)
         elif cookie_auth:
-            self.session.headers.update(
-                {"cookie": "_simpleauth_sess={}".format(cookie_auth)}
+            self._set_cookies(parse_cookie_string(cookie_auth))
+
+    ###
+    # Auth
+    ###
+    def _set_cookies(self, pairs):
+        if not pairs:
+            raise AuthenticationError("No cookies were given")
+        for name, value in pairs:
+            self.session.cookies.set_cookie(_humble_cookie(name, value))
+
+    def _load_cookie_file(self, cookie_path):
+        try:
+            cookie_jar = http.cookiejar.MozillaCookieJar(cookie_path)
+            cookie_jar.load(ignore_discard=True, ignore_expires=True)
+        except http.cookiejar.LoadError:
+            # Not a Netscape file, treat it as a raw "name=value; ..." string
+            with open(cookie_path, "r") as f:
+                self._set_cookies(parse_cookie_string(f.read()))
+            return
+
+        kept = 0
+        for cookie in cookie_jar:
+            if _is_humble_domain(cookie.domain):
+                self.session.cookies.set_cookie(cookie)
+                kept += 1
+            else:
+                logger.debug("Ignoring cookie for {}".format(cookie.domain))
+        if kept == 0:
+            raise AuthenticationError(
+                "No {} cookies found in {}".format(HUMBLE_DOMAIN, cookie_path)
             )
 
+    def _check_logged_in(self):
+        r = self._request(self.session, "GET", BASE_URL + "/user/settings")
+        match = re.search(r'"logged_in"\s*:\s*(true|false)', r.text)
+        if match and match.group(1) == "false":
+            raise AuthenticationError(
+                "Not logged in. The ory_session cookie is missing, wrong, or has "
+                "expired. Log in again in your browser and copy a fresh cookie."
+            )
+        if match is None:
+            logger.warning("Could not tell if the session is logged in, continuing")
+
+    ###
+    # HTTP
+    ###
+    def _polite_wait(self):
+        if self._last_request is not None and self.delay > 0:
+            remaining = self.delay - (time.monotonic() - self._last_request)
+            if remaining > 0:
+                time.sleep(remaining)
+        self._last_request = time.monotonic()
+
+    def _sleep_before_retry(self, attempt, response=None):
+        wait = self.retry_backoff * (2**attempt)
+        if response is not None and response.headers.get("Retry-After", "").isdigit():
+            wait = max(wait, min(int(response.headers["Retry-After"]), 60))
+        if wait > 0:
+            time.sleep(wait)
+
+    def _request(self, session, method, url, **kwargs):
+        """Make a request, politely spaced, retrying connection errors and
+        retryable status codes. Raises for any other non-2xx status."""
+        last_error = None
+        for attempt in range(self.retries):
+            self._polite_wait()
+            response = None
+            try:
+                response = session.request(method, url, timeout=60, **kwargs)
+            except requests.RequestException as e:
+                last_error = e
+                logger.debug("{} {} failed: {}".format(method, url, e))
+            else:
+                if response.status_code not in RETRY_STATUS_CODES:
+                    response.raise_for_status()
+                    return response
+                last_error = requests.HTTPError(
+                    "{} for url: {}".format(response.status_code, url),
+                    response=response,
+                )
+            if attempt + 1 < self.retries:
+                self._sleep_before_retry(attempt, response)
+        raise last_error
+
+    ###
+    # Library and bundle pages
+    ###
     def start(self):
         self.cache_file = os.path.join(self.library_path, ".cache.json")
         self.cache_data = self._load_cache_data(self.cache_file)
+
+        if self.trove is True:
+            logger.error(
+                "The Humble Trove is not supported since the Humble Bundle "
+                "site was rebuilt"
+            )
+            return
+
+        self._check_logged_in()
         self.purchase_keys = (
             self.purchase_keys if self.purchase_keys else self._get_purchase_keys()
         )
+        for bundle_id in self.purchase_keys:
+            try:
+                self._process_bundle(bundle_id)
+            except (requests.RequestException, SignedUrlError, ValueError):
+                logger.exception("Failed to process bundle {}".format(bundle_id))
 
-        if self.trove is True:
-            logger.info("Only checking the Humble Trove...")
-            for product in self._get_trove_products():
-                title = _clean_name(product["human-name"])
-                self._process_trove_product(title, product)
-        else:
-            for order_id in self.purchase_keys:
-                self._process_order_id(order_id)
+    def _get_page_flight(self, url):
+        r = self._request(self.session, "GET", url)
+        return rsc.flight_text(r.text), r.text
 
-    def _get_trove_download_url(self, machine_name, web_name):
-        try:
-            sign_r = self.session.post(
-                "https://www.humblebundle.com/api/v1/user/download/sign",
-                data={
-                    "machine_name": machine_name,
-                    "filename": web_name,
-                },
-            )
-        except Exception:
-            logger.error(
-                "Failed to get download url for trove product {title}".format(
-                    title=web_name
+    def _library_ids(self, flight):
+        for items in rsc.find_json_values(flight, "bundleItems"):
+            if isinstance(items, list):
+                return [
+                    item["productEntitlementId"]
+                    for item in items
+                    if isinstance(item, dict) and item.get("productEntitlementId")
+                ]
+        # Layout changed, fall back to any entitlement id in the data
+        return re.findall(r'"productEntitlementId":"([^"]+)"', flight)
+
+    def _get_purchase_keys(self):
+        """Return the ids of every bundle in the library.
+
+        The captured library page carries the whole library in its first
+        response (the pages shown in the UI are client side). Further
+        `?page=N` pages are still tried and the result de-duplicated, so a
+        server side paginated library is not silently cut short.
+        """
+        ids = []
+        seen = set()
+        for page in range(1, MAX_LIBRARY_PAGES + 1):
+            url = BASE_URL + "/home/library"
+            if page > 1:
+                url += "?page={}".format(page)
+            try:
+                flight, _ = self._get_page_flight(url)
+            except requests.RequestException:
+                if page == 1:
+                    raise
+                logger.debug("No library page {}".format(page))
+                break
+
+            if page == 1 and "bundleItems" not in flight:
+                raise AuthenticationError(
+                    "Unable to read the library, cookies missing or expired?"
                 )
+
+            new_ids = [i for i in self._library_ids(flight) if i not in seen]
+            if not new_ids:
+                break
+            seen.update(new_ids)
+            ids.extend(new_ids)
+            logger.debug("Library page {} added {} bundles".format(page, len(new_ids)))
+        logger.info("Found {} bundles in the library".format(len(ids)))
+        return ids
+
+    def _get_bundle(self, bundle_id):
+        url = "{}/home/library/{}".format(BASE_URL, bundle_id)
+        flight, html = self._get_page_flight(url)
+        for library_item in rsc.find_json_values(flight, "userLibraryItem"):
+            if isinstance(library_item, dict):
+                return library_item, html
+        raise ValueError("Bundle page for {} has no library item".format(bundle_id))
+
+    ###
+    # Signed urls
+    ###
+    def _discover_action_id(self, html, page_url):
+        chunk_paths = []
+        for path in re.findall(r"/_next/static/[^\"'\s\\<>]+?\.js", html):
+            if path not in chunk_paths:
+                chunk_paths.append(path)
+        pattern = re.compile(
+            r'createServerReference\)?\(\s*"([0-9a-fA-F]+)"[^()]*?"{}"'.format(
+                SIGNED_URLS_ACTION
             )
+        )
+        for path in chunk_paths:
+            try:
+                chunk = self._request(
+                    self.public_session, "GET", urljoin(page_url, path)
+                ).text
+            except requests.RequestException:
+                logger.debug("Could not load chunk {}".format(path))
+                continue
+            match = pattern.search(chunk)
+            if match:
+                logger.debug(
+                    "Found {} action id {}".format(SIGNED_URLS_ACTION, match.group(1))
+                )
+                return match.group(1)
+        raise SignedUrlError(
+            "Could not find the {} action in the site's JS".format(SIGNED_URLS_ACTION)
+        )
+
+    def _call_signed_urls_action(self, action_id, bundle_url, entitlement_ids):
+        r = self._request(
+            self.session,
+            "POST",
+            bundle_url,
+            data=json.dumps([entitlement_ids]),
+            headers={
+                "Next-Action": action_id,
+                "Content-Type": "text/plain;charset=UTF-8",
+                "Accept": "text/x-component",
+                "Origin": BASE_URL,
+                "Referer": bundle_url,
+            },
+        )
+        result = rsc.parse_action_response(r.text)
+        if result is None or result.get("ok") is not True:
+            raise SignedUrlError("Signed url request was not accepted")
+        data = result.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("signedUrls"), dict):
+            raise SignedUrlError("Signed url response has no signedUrls")
+        return data["signedUrls"]
+
+    def _get_signed_urls(self, bundle_id, bundle_html, entitlement_ids):
+        """Return {downloadKey: {filename: signed_url}} for the entitlements."""
+        bundle_url = "{}/home/library/{}".format(BASE_URL, bundle_id)
+        if self._action_id is None:
+            self._action_id = self._discover_action_id(bundle_html, bundle_url)
+
+        try:
+            by_machine = self._call_signed_urls_action(
+                self._action_id, bundle_url, entitlement_ids
+            )
+        except (SignedUrlError, requests.RequestException):
+            if self._rediscovered:
+                raise
+            # The action id changes with each site deploy, find the current one
+            self._rediscovered = True
+            logger.info("Signed url request failed, looking for a new action id")
+            old_id = self._action_id
+            self._action_id = self._discover_action_id(bundle_html, bundle_url)
+            if self._action_id == old_id:
+                raise
+            by_machine = self._call_signed_urls_action(
+                self._action_id, bundle_url, entitlement_ids
+            )
+
+        merged = {}
+        for downloads in by_machine.values():
+            if not isinstance(downloads, dict):
+                continue
+            for download_key, files in downloads.items():
+                if isinstance(files, dict):
+                    merged.setdefault(download_key, {}).update(files)
+        return merged
+
+    ###
+    # Processing
+    ###
+    def _file_name(self, web_name):
+        name = web_name.split("?")[0].split("/")[-1].strip()
+        if name in ("", ".", ".."):
             return None
+        return name
 
-        logger.debug("Signed url response {sign_r}".format(sign_r=sign_r))
-        if sign_r.json().get("_errors") == "Unauthorized":
-            logger.critical("Your account does not have access to the Trove")
-            sys.exit()
-        signed_url = sign_r.json()["signed_url"]
-        logger.debug("Signed url {signed_url}".format(signed_url=signed_url))
-        return signed_url
+    def _wanted_files(self, bundle_id, bundle_title, item):
+        """List the files of a library item that should be downloaded."""
+        item_title = _clean_name(item.get("title") or "") or item["id"]
+        downloads = item.get("downloads")
+        if not isinstance(downloads, list):
+            logger.info(
+                "No downloads: {}/{}".format(bundle_title, item_title),
+            )
+            return []
 
-    def _process_trove_product(self, title, product):
-        for platform, download in product["downloads"].items():
-            # Sometimes the name has a dir in it
-            # Example is "Broken Sword 5 - the Serpent's Curse"
-            # Only the windows file has a dir like
-            # "revolutionsoftware/BS5_v2.2.1-win32.zip"
+        wanted = []
+        for download in downloads:
+            platform = download.get("platform", "")
             if self._should_download_platform(platform) is False:
                 logger.info(
                     "Skipping {platform} for {product_title}".format(
-                        platform=platform, product_title=title
+                        platform=platform, product_title=item_title
                     )
                 )
                 continue
 
-            web_name = download["url"]["web"].split("/")[-1]
-            if self._should_download_file_by_ext_and_log(web_name) is False:
-                continue
-
-            cache_file_key = "trove:{name}".format(name=web_name)
-            file_info = {
-                "uploaded_at": (
-                    download.get("uploaded_at")
-                    or download.get("timestamp")
-                    or product.get("date_added", "0")
-                ),
-                "md5": download.get("md5", "UNKNOWN_MD5"),
-            }
-            cache_file_info = self.cache_data.get(cache_file_key, {})
-
-            if cache_file_info != {} and self.update is not True:
-                # Do not care about checking for updates at this time
-                continue
-
-            if file_info["uploaded_at"] != cache_file_info.get(
-                "uploaded_at"
-            ) and file_info["md5"] != cache_file_info.get("md5"):
-                product_folder = os.path.join(self.library_path, "Humble Trove", title)
-                # Create directory to save the files to
-                try:
-                    os.makedirs(product_folder)
-                except OSError:
-                    pass
-                local_filename = os.path.join(
-                    product_folder,
-                    web_name,
-                )
-                signed_url = self._get_trove_download_url(
-                    download["machine_name"],
-                    web_name,
-                )
-                if signed_url is None:
-                    # Failed to get signed url. Error logged in fn
-                    continue
-
-                try:
-                    product_r = self.session.get(signed_url, stream=True)
-                except Exception:
-                    logger.error(
-                        "Failed to get trove product {title}".format(title=web_name)
+            for file_struct in download.get("downloadStruct") or []:
+                urls = file_struct.get("url") or {}
+                kinds = ["web"] + (["bittorrent"] if self.torrents else [])
+                if not any(urls.get(kind) for kind in kinds):
+                    logger.info(
+                        "No downloadable url(s) found: {}/{}".format(
+                            bundle_title, item_title
+                        )
                     )
                     continue
-
-                if "uploaded_at" in cache_file_info:
-                    uploaded_at = time.strftime(
-                        "%Y-%m-%d", time.localtime(int(cache_file_info["uploaded_at"]))
+                for kind in kinds:
+                    web_name = urls.get(kind)
+                    if not web_name:
+                        continue
+                    filename = self._file_name(web_name)
+                    if filename is None:
+                        logger.error("Bad file name {!r}".format(web_name))
+                        continue
+                    if self._should_download_file_by_ext_and_log(filename) is False:
+                        continue
+                    # The checksums and size describe the web file only
+                    is_web = kind == "web"
+                    wanted.append(
+                        {
+                            "item_id": item["id"],
+                            "item_title": item_title,
+                            "download_key": download.get("key"),
+                            "web_name": web_name,
+                            "filename": filename,
+                            "folder": os.path.join(
+                                self.library_path, bundle_title, item_title
+                            ),
+                            "cache_key": "{}:{}".format(item["id"], filename),
+                            "md5": file_struct.get("md5") if is_web else None,
+                            "sha1": file_struct.get("sha1") if is_web else None,
+                            "size": file_struct.get("fileSize") if is_web else None,
+                        }
                     )
-                else:
-                    uploaded_at = None
+        return wanted
 
-                self._process_download(
-                    product_r,
-                    cache_file_key,
-                    file_info,
-                    local_filename,
-                    rename_str=uploaded_at,
-                )
+    def _file_hash(self, path, algorithm):
+        h = hashlib.new(algorithm)
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
 
-    def _get_trove_products(self):
-        trove_products = []
-        idx = 0
-        trove_base_url = "https://www.humblebundle.com/client/catalog?index={idx}"
-        while True:
-            logger.debug(
-                "Collecting trove product data from api pg:{idx} ...".format(idx=idx)
+    def _local_file_matches(self, wanted, local_file):
+        """True if the file already on disk is the one we would download,
+        which picks up files from earlier versions of this tool."""
+        if not os.path.isfile(local_file):
+            return False
+        for algorithm in ("md5", "sha1"):
+            if wanted[algorithm]:
+                return self._file_hash(local_file, algorithm) == wanted[algorithm]
+        if isinstance(wanted["size"], int):
+            return os.path.getsize(local_file) == wanted["size"]
+        return False
+
+    def _needs_download(self, wanted):
+        """Decide whether a file needs downloading, using the cache and the
+        files already on disk. Returns (needed, update_of_cached_file)."""
+        cache_info = self.cache_data.get(wanted["cache_key"], {})
+        local_file = os.path.join(wanted["folder"], wanted["filename"])
+
+        if cache_info:
+            if self.update is not True:
+                return False, False
+            for algorithm in ("md5", "sha1"):
+                if wanted[algorithm] and cache_info.get(algorithm):
+                    if wanted[algorithm] == cache_info[algorithm]:
+                        return False, False
+                    return True, True
+            # Nothing to compare, so there is no sign it was updated
+            return False, False
+
+        if self._local_file_matches(wanted, local_file):
+            logger.debug("Already on disk: {}".format(local_file))
+            self._update_cache_data(wanted["cache_key"], self._file_info(wanted))
+            return False, False
+        return True, False
+
+    def _file_info(self, wanted, last_modified=None):
+        file_info = {
+            "url_last_modified": last_modified
+            or datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%a, %d %b %Y %H:%M:%S GMT"
             )
-            trove_page_url = trove_base_url.format(idx=idx)
-            try:
-                trove_r = self.session.get(trove_page_url)
-            except Exception:
-                logger.error("Failed to get products from Humble Trove")
-                return []
+        }
+        for algorithm in ("md5", "sha1"):
+            if wanted[algorithm]:
+                file_info[algorithm] = wanted[algorithm]
+        return file_info
 
-            page_content = trove_r.json()
+    def _process_bundle(self, bundle_id):
+        library_item, bundle_html = self._get_bundle(bundle_id)
+        bundle_title = _clean_name(library_item.get("title") or "") or bundle_id
+        logger.info("Checking bundle: " + str(bundle_title))
 
-            if len(page_content) == 0:
-                break
-
-            trove_products.extend(page_content)
-            idx += 1
-
-        return trove_products
-
-    def _process_order_id(self, order_id):
-        order_url = "https://www.humblebundle.com/api/v1/order/{order_id}?all_tpkds=true".format(
-            order_id=order_id
-        )
-        try:
-            order_r = self.session.get(
-                order_url,
-                headers={
-                    "content-type": "application/json",
-                    "content-encoding": "gzip",
-                },
-            )
-        except Exception:
-            logger.error("Failed to get order key {order_id}".format(order_id=order_id))
+        entitlements = library_item.get("entitlements") or {}
+        items = entitlements.get("downloads")
+        if not isinstance(items, list):
             return
 
-        logger.debug("Order request: {order_r}".format(order_r=order_r))
-        order = order_r.json()
-        bundle_title = _clean_name(order["product"]["human_name"])
-        logger.info("Checking bundle: " + str(bundle_title))
-        for product in order["subproducts"]:
-            self._process_product(order_id, bundle_title, product)
+        to_download = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            for wanted in self._wanted_files(bundle_id, bundle_title, item):
+                needed, is_update = self._needs_download(wanted)
+                if needed:
+                    wanted["is_update"] = is_update
+                    to_download.append(wanted)
 
+        if not to_download:
+            return
+
+        item_ids = list(dict.fromkeys(w["item_id"] for w in to_download))
+        signed = self._get_signed_urls(bundle_id, bundle_html, item_ids)
+
+        # If a batch did not cover an item, ask for that item on its own
+        for item_id in item_ids:
+            missing = [
+                w
+                for w in to_download
+                if w["item_id"] == item_id
+                and w["web_name"] not in signed.get(w["download_key"], {})
+            ]
+            if missing and len(item_ids) > 1:
+                try:
+                    extra = self._get_signed_urls(bundle_id, bundle_html, [item_id])
+                except (SignedUrlError, requests.RequestException):
+                    logger.exception("Failed to sign urls for item {}".format(item_id))
+                    continue
+                for download_key, files in extra.items():
+                    signed.setdefault(download_key, {}).update(files)
+
+        for wanted in to_download:
+            url = signed.get(wanted["download_key"], {}).get(wanted["web_name"])
+            if url is None:
+                logger.error(
+                    "No signed url for {}/{}".format(
+                        wanted["item_title"], wanted["filename"]
+                    )
+                )
+                continue
+            try:
+                self._download_wanted(wanted, url)
+            except Exception:
+                logger.exception("Failed to download {}".format(wanted["filename"]))
+
+    ###
+    # Downloading
+    ###
     def _rename_old_file(self, local_filename, append_str):
         # Check if older file exists, if so rename
         if os.path.isfile(local_filename) is True:
-            filename_parts = local_filename.rsplit(".", 1)
-            new_name = "{name}_{append_str}.{ext}".format(
-                name=filename_parts[0], append_str=append_str, ext=filename_parts[1]
+            base, ext = os.path.splitext(local_filename)
+            new_name = "{name}_{append_str}{ext}".format(
+                name=base, append_str=append_str, ext=ext
             )
             os.rename(local_filename, new_name)
             logger.info("Renamed older file to {new_name}".format(new_name=new_name))
 
-    def _process_product(self, order_id, bundle_title, product):
-        product_title = _clean_name(product["human_name"])
-        # Get all types of download for a product
-        for download_type in product["downloads"]:
-            if self._should_download_platform(download_type["platform"]) is False:
-                logger.info(
-                    "Skipping {platform} for {product_title}".format(
-                        platform=download_type["platform"], product_title=product_title
-                    )
-                )
-                continue
-
-            product_folder = os.path.join(
-                self.library_path, bundle_title, product_title
+    def _old_file_date(self, cache_key):
+        cached = self.cache_data.get(cache_key, {}).get("url_last_modified")
+        try:
+            return datetime.datetime.strptime(cached, CACHE_DATE_FORMAT).strftime(
+                "%Y-%m-%d"
             )
-            # Create directory to save the files to
+        except (TypeError, ValueError):
+            return datetime.date.today().strftime("%Y-%m-%d")
+
+    def _download_wanted(self, wanted, url):
+        os.makedirs(wanted["folder"], exist_ok=True)
+        local_file = os.path.join(wanted["folder"], wanted["filename"])
+        part_file = local_file + ".part"
+
+        logger.info("Downloading: {local_filename}".format(local_filename=local_file))
+        last_modified = None
+        for attempt in range(self.retries):
             try:
-                os.makedirs(product_folder)
-            except OSError:
-                pass
+                last_modified = self._download_file(url, part_file, wanted)
+                break
+            except (Exception, KeyboardInterrupt) as e:
+                if self.progress_bar:
+                    # Do not overwrite the progress bar on next print
+                    print()
+                self._remove_quietly(part_file)
+                if isinstance(e, KeyboardInterrupt):
+                    sys.exit()
+                retryable = not (
+                    isinstance(e, requests.HTTPError)
+                    and e.response is not None
+                    and e.response.status_code < 500
+                    and e.response.status_code != 429
+                )
+                logger.error("Failed to download file {}: {}".format(local_file, e))
+                if not retryable or attempt + 1 >= self.retries:
+                    return False
+                self._sleep_before_retry(attempt)
 
-            # Download each file type of a product
-            for file_type in download_type["download_struct"]:
-                try:
-                    if "url" in file_type and "web" in file_type["url"]:
-                        # downloadable URL
-                        url = file_type["url"]["web"]
+        if wanted.get("is_update"):
+            self._rename_old_file(local_file, self._old_file_date(wanted["cache_key"]))
+        os.replace(part_file, local_file)
+        if self.progress_bar:
+            print()
+        self._update_cache_data(
+            wanted["cache_key"], self._file_info(wanted, last_modified)
+        )
+        return True
 
-                        url_filename = url.split("?")[0].split("/")[-1]
+    def _remove_quietly(self, path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
-                        if (
-                            self._should_download_file_by_ext_and_log(url_filename)
-                            is False
-                        ):
-                            continue
+    def _download_file(self, url, part_file, wanted):
+        """Download url to part_file (never sending Humble cookies), verify
+        the checksum when one is known and return the Last-Modified value."""
+        self._polite_wait()
+        verify_with = next((a for a in ("md5", "sha1") if wanted[a]), None)
+        digest = hashlib.new(verify_with) if verify_with else None
 
-                        cache_file_key = order_id + ":" + url_filename
-                        try:
-                            self._check_cache_and_download(
-                                cache_file_key, url, product_folder, url_filename
-                            )
-                        except FileExistsError:
-                            continue
-                        except Exception:
-                            logger.exception("Failed to download {url}".format(url=url))
-                    elif "asm_config" in file_type:
-                        # asm.js game playable directly in the browser
-                        game_name = file_type["asm_config"]["display_item"]
-                        local_folder = os.path.join(product_folder, game_name)
-                        # Create directory to save the files to
-                        try:
-                            os.makedirs(local_folder, exist_ok=True)  # noqa: E701
-                        except OSError:
-                            pass  # noqa: E701
+        with self.public_session.get(url, stream=True, timeout=60) as product_r:
+            product_r.raise_for_status()
+            total_length = product_r.headers.get("content-length")
+            total_length = int(total_length) if total_length else None
+            dl = 0
+            with open(part_file, "wb") as outfile:
+                for data in product_r.iter_content(chunk_size=65536):
+                    dl += len(data)
+                    outfile.write(data)
+                    if digest:
+                        digest.update(data)
+                    self._show_progress(dl, total_length)
 
-                        # get the HTML file that presents the game, used in the Humble web interface iframe
-                        asmjs_html_filename = game_name + ".html"
-                        asmjs_local_html_filename = game_name + ".local.html"
-                        cache_file_key = order_id + ":" + asmjs_html_filename
-                        # game_name might be "game" or "game_asm" but the path to the file here always uses the "game_asm" version
-                        game_asm_name = file_type["asm_manifest"]["asmFile"].split("/")[
-                            2
-                        ]
-                        asmjs_url = (
-                            "https://www.humblebundle.com/play/asmjs/"
-                            + game_asm_name
-                            + "/"
-                            + order_id
-                        )
+            if total_length is not None and dl < total_length:
+                raise ValueError("Download did not complete")
+            if total_length is not None and dl > total_length:
+                logger.warning("Downloaded more content than expected")
+            if digest and digest.hexdigest().lower() != wanted[verify_with].lower():
+                raise ValueError("{} checksum mismatch".format(verify_with))
+            return product_r.headers.get("Last-Modified")
 
-                        if (
-                            self._should_download_file_by_ext_and_log(
-                                asmjs_html_filename
-                            )
-                            is False
-                        ):
-                            continue
+    def _show_progress(self, dl, total_length):
+        if not self.progress_bar:
+            return
+        if total_length is None:
+            print("\t{dl}".format(dl=dl), end="\r")
+            return
+        pb_width = 50
+        done = int(pb_width * dl / total_length)
+        print(
+            "\t{percent}% [{filler}{space}]".format(
+                percent=int(done * (100 / pb_width)),
+                filler="=" * min(max(done, 0), pb_width),
+                space=" " * min(max((pb_width - done), 0), pb_width),
+            ),
+            end="\r",
+        )
 
-                        downloaded = False
-                        try:
-                            downloaded = self._check_cache_and_download(
-                                cache_file_key,
-                                asmjs_url,
-                                local_folder,
-                                asmjs_html_filename,
-                            )
-                        except FileExistsError:
-                            pass  # we should download the asm/data files even if the html file was previously downloaded
-                        except Exception:
-                            logger.exception(
-                                "Failed to download {asmjs_url}".format(
-                                    asmjs_url=asmjs_url
-                                )
-                            )
-                            continue
-
-                        # read from the html file a version of file_type['asm_manifest'] with HMAC/etc auth params on the URLs
-                        with open(
-                            os.path.join(local_folder, asmjs_html_filename), "r"
-                        ) as asmjs_html:
-                            asmjs_page = parsel.Selector(text=asmjs_html.read())
-                            asm_player_data_text = asmjs_page.css(
-                                "#webpack-asm-player-data::text"
-                            ).get()  # noqa: E501
-                            asm_player_data = json.loads(asm_player_data_text)
-
-                        if downloaded:
-                            # create the local playable version of the html file
-                            # by replacing remote manifest URLs with the local filename
-                            try:
-                                with open(
-                                    os.path.join(local_folder, asmjs_html_filename), "r"
-                                ) as asmjs_html:
-                                    with open(
-                                        os.path.join(
-                                            local_folder, asmjs_local_html_filename
-                                        ),
-                                        "w",
-                                    ) as asmjs_local_html:
-                                        for line in asmjs_html:
-                                            for (
-                                                local_filename,
-                                                remote_file,
-                                            ) in asm_player_data["asmOptions"][
-                                                "manifest"
-                                            ].items():
-                                                line = line.replace(
-                                                    f'"{local_filename}": "{remote_file}"',
-                                                    f'"{local_filename}": "{local_filename}"',
-                                                )
-                                            asmjs_local_html.write(line)
-                            except Exception:
-                                logger.exception(
-                                    "Failed to create local version of {asmjs_html_filename}".format(
-                                        asmjs_html_filename=asmjs_html_filename
-                                    )
-                                )
-
-                        # TODO deduplicate these files? Osmos example has 3 unique files and 2 dupes with different names
-                        for local_filename, remote_file in asm_player_data[
-                            "asmOptions"
-                        ]["manifest"].items():
-                            cache_file_key = (
-                                order_id + ":" + game_name + ":" + local_filename
-                            )
-                            try:
-                                self._check_cache_and_download(
-                                    cache_file_key,
-                                    remote_file,
-                                    local_folder,
-                                    local_filename,
-                                )
-                            except FileExistsError:
-                                continue
-                            except Exception:
-                                logger.exception(
-                                    "Failed to download {url}".format(url=url)
-                                )
-                                continue
-
-                    elif "external_link" in file_type:
-                        logger.info(
-                            "External url found: {bundle_title}/{product_title} : {url}".format(
-                                bundle_title=bundle_title,
-                                product_title=product_title,
-                                url=file_type["external_link"],
-                            )
-                        )
-
-                    else:
-                        logger.info(
-                            "No downloadable url(s) found: {bundle_title}/{product_title}".format(
-                                bundle_title=bundle_title, product_title=product_title
-                            )
-                        )
-                        logger.info(file_type)
-                        continue
-                except Exception:
-                    logger.exception(
-                        "Failed to download this 'file':\n{file_type}".format(
-                            file_type=file_type
-                        )
-                    )
-                    continue
-
+    ###
+    # Cache
+    ###
     def _update_cache_data(self, cache_file_key, file_info):
         self.cache_data[cache_file_key] = file_info
         # Update cache file with newest data so if the script
         # quits it can keep track of the progress
         # Note: Only safe because of single thread,
         # need to change if refactor to multi threading
-        with open(self.cache_file, "w") as outfile:
+        os.makedirs(os.path.dirname(self.cache_file) or ".", exist_ok=True)
+        tmp_file = self.cache_file + ".tmp"
+        with open(tmp_file, "w") as outfile:
             json.dump(
                 self.cache_data,
                 outfile,
                 sort_keys=True,
                 indent=4,
             )
-
-    def _check_cache_and_download(
-        self, cache_file_key, remote_file, local_folder, local_filename
-    ):
-        cache_file_info = self.cache_data.get(cache_file_key, {})
-
-        if cache_file_info != {} and self.update is not True:
-            # Do not care about checking for updates at this time
-            raise FileExistsError
-
-        try:
-            remote_file_r = self.session.get(remote_file, stream=True)
-        except Exception:
-            logger.exception(
-                "Failed to download {remote_file}".format(remote_file=remote_file)
-            )
-            return False
-
-        # Check to see if the file still exists
-        if remote_file_r.status_code != 200:
-            logger.debug(
-                "File unavailable {remote_file} status code {status_code}".format(
-                    remote_file=remote_file, status_code=remote_file_r.status_code
-                )
-            )
-            return False
-
-        logger.debug(
-            "Item request: {remote_file_r}, Url: {remote_file}".format(
-                remote_file_r=remote_file_r, remote_file=remote_file
-            )
-        )
-        file_info = {}
-        if "Last-Modified" in remote_file_r.headers:
-            file_info["url_last_modified"] = remote_file_r.headers["Last-Modified"]
-            if file_info["url_last_modified"] == cache_file_info.get(
-                "url_last_modified"
-            ):
-                return False
-        if "url_last_modified" in cache_file_info:
-            last_modified = datetime.datetime.strptime(
-                cache_file_info["url_last_modified"], "%a, %d %b %Y %H:%M:%S %Z"
-            ).strftime("%Y-%m-%d")
-        else:
-            last_modified = None
-
-        local_file = os.path.join(local_folder, local_filename)
-        # Create directory to save the file to, which might not exist if there's a subdirectory included
-        try:
-            os.makedirs(os.path.dirname(local_file), exist_ok=True)  # noqa: E701
-        except OSError:
-            raise  # noqa: E701
-
-        return self._process_download(
-            remote_file_r,
-            cache_file_key,
-            file_info,
-            local_file,
-            rename_str=last_modified,
-        )
-
-    def _process_download(
-        self, open_r, cache_file_key, file_info, local_filename, rename_str=None
-    ):
-        try:
-            if rename_str:
-                self._rename_old_file(local_filename, rename_str)
-
-            self._download_file(open_r, local_filename)
-
-        except (Exception, KeyboardInterrupt) as e:
-            if self.progress_bar:
-                # Do not overwrite the progress bar on next print
-                print()
-            logger.error(
-                "Failed to download file {local_filename}".format(
-                    local_filename=local_filename
-                )
-            )
-
-            # Clean up broken downloaded file
-            try:
-                os.remove(local_filename)
-            except OSError:
-                pass
-
-            if type(e).__name__ == "KeyboardInterrupt":
-                sys.exit()
-
-            return False
-
-        else:
-            if self.progress_bar:
-                # Do not overwrite the progress bar on next print
-                print()
-            if "url_last_modified" not in file_info:
-                # no Last-Modified header so we set the time of the current download
-                # this will result in the file not being re-downloaded by default later
-                file_info["url_last_modified"] = datetime.datetime.now().strftime(
-                    "%a, %d %b %Y %H:%M:%S %Z"
-                )
-            self._update_cache_data(cache_file_key, file_info)
-
-        finally:
-            # Since its a stream connection, make sure to close it
-            open_r.connection.close()
-            return True
-
-    def _download_file(self, product_r, local_filename):
-        logger.info(
-            "Downloading: {local_filename}".format(local_filename=local_filename)
-        )
-
-        with open(local_filename, "wb") as outfile:
-            total_length = product_r.headers.get("content-length")
-            if total_length is None:  # no content length header
-                dl = 0
-                for data in product_r.iter_content(chunk_size=4096):
-                    dl += len(data)
-                    outfile.write(data)
-                    if self.progress_bar:
-                        print(
-                            "\t{dl}".format(dl=dl),
-                            end="\r",
-                        )
-            else:
-                dl = 0
-                total_length = int(total_length)
-                for data in product_r.iter_content(chunk_size=4096):
-                    dl += len(data)
-                    outfile.write(data)
-                    pb_width = 50
-                    done = int(pb_width * dl / total_length)
-                    if self.progress_bar:
-                        print(
-                            "\t{percent}% [{filler}{space}]".format(
-                                percent=int(done * (100 / pb_width)),
-                                filler="=" * min(max(done, 0), pb_width),
-                                space=" " * min(max((pb_width - done), 0), pb_width),
-                            ),
-                            end="\r",
-                        )
-
-                if dl < total_length:
-                    raise ValueError("Download did not complete")
-                if dl > total_length:
-                    print()
-                    logger.warn("Downloaded more content than expected")
+        os.replace(tmp_file, self.cache_file)
 
     def _load_cache_data(self, cache_file):
         try:
@@ -600,23 +714,9 @@ class DownloadLibrary:
 
         return cache_data
 
-    def _get_purchase_keys(self):
-        try:
-            library_r = self.session.get("https://www.humblebundle.com/home/library")
-        except Exception:
-            logger.exception("Failed to get list of purchases")
-            return []
-
-        logger.debug("Library request: " + str(library_r))
-        library_page = parsel.Selector(text=library_r.text)
-        user_data = (
-            library_page.css("#user-home-json-data").xpath("string()").extract_first()
-        )
-        if user_data is None:
-            raise Exception("Unable to download user-data, cookies missing?")
-        orders_json = json.loads(user_data)
-        return orders_json["gamekeys"]
-
+    ###
+    # Filters
+    ###
     def _should_download_platform(self, platform):
         platform = platform.lower()
         if self.platform_include and platform not in self.platform_include:

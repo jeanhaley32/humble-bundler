@@ -11,13 +11,13 @@ After that it will only download the content that has been updated or is missing
 
 ## Features
 
-- support for Humble Trove _(`--trove` flag)_
 - downloads new and updated content from your Humble Bundle Library on each run _(only check for updates if using `--update`)_
 - cli command for easy use (downloading will also work on a headless system)
-- works for SSO and 2FA accounts
+- works for SSO and 2FA accounts (you log in in your browser and hand over the session cookie)
 - optional progress bar for each item downloaded _(`--progress` flag)_
 - optional filter by file types using an include _or_ exclude list _(`--include/--exclude` flag)_
 - optional filter by platform types like video, ebook, etc... _(`--platform` flag)_
+- downloads are checked against the md5/sha1 Humble publishes, torrents are skipped unless asked for _(`--torrents` flag)_
 
 
 ## Install
@@ -37,26 +37,33 @@ Remember to mount your download directory in the container using dockers `-v` ar
 ## Instructions
 
 
-### 1. Getting cookies
+### 1. Getting your session cookie
 
-First thing to do is get your account cookies.
-This can be done by getting a browser extension that lets you see or export your cookies.
+Humble Bundle rebuilt its site, and logging in now sets a cookie named `ory_session_<something>`
+(the part after `ory_session_` differs per account). The tool needs that cookie.
 
 - **Method 1 (recommended)**
-    - Get the value of the cookie called `_simpleauth_sess` and pass that value using `-s 'COOKIE_VALUE'`
-    - Note: The quotes in the cookie value are part of the value, you might need to wrap the entire value
-      (including double quotes) in single quotes. Some suggestions for common issues can be found in [issue #50](https://github.com/xtream1101/humblebundle-downloader/issues/50)
+    - Log in to humblebundle.com in your browser, open the developer tools (Application/Storage tab, Cookies)
+      and copy the cookie whose name starts with `ory_session_`.
+    - Pass the whole cookie as `name=value`: `-s 'ory_session_xxxx=VALUE'`. Wrap it in single quotes.
+      A bare value without the `name=` part is rejected.
 
 - **Method 2**
-    - Export the cookies in the Netscape format using an extension.  
+    - Export your cookies in the Netscape format using an extension and pass the file with `--cookie-file`.
+      Only cookies for `humblebundle.com` are used, everything else in the file is ignored.
+    - A text file holding a raw cookie string (`ory_session_xxxx=VALUE; other=value`) also works.
       If your exported cookie file is not working, it may be a formatting issue.
       This can be fixed by running the command `curl -b cookies.orig.txt --cookie-jar cookies.txt http://bogus`
+
+The cookie is only ever sent to `humblebundle.com`. The files themselves are downloaded from Humble's CDN
+using signed links, and your cookie is not sent there.
+If the cookie is missing or has expired the tool stops and says you are not logged in; copy a fresh one.
 
 
 ### 2. Downloading your library
 
 Use the following command to download your Humble Bundle Library:  
-`hbd --cookie-file cookies.txt --library-path "Downloaded Library" --progress`  
+`hbd --session-auth 'ory_session_xxxx=VALUE' --library-path "Downloaded Library" --progress`  
 _If using the docker image, exclude the `hbd` part of the command_
 
 This directory structure will be used:  
@@ -71,5 +78,15 @@ This directory structure will be used:
 - Find supported platforms for the `--platform` flag by visiting your Humble Bundle Library
   and look under the **Platform** dropdown
 - Download select bundles by using the `-k` or `--keys` flag.
-  Find these keys by going to your _Purchases_ section,
-  click on a products and there should be a `downloads?key=XXXX` in the url.
+  Find the key by opening the bundle in your library, it is the last part of the url:
+  `https://www.humblebundle.com/home/library/<key>`.
+- Requests are spaced out by `--delay` seconds (default 1) to be gentle on Humble's servers.
+- `--update` compares the checksum Humble publishes with the one recorded when the file was downloaded.
+  If it changed, the old file is renamed with a date and the new one is downloaded.
+- Files downloaded by older versions of this tool (same `Purchase Name/Item Name/` layout) are recognised
+  by their checksum and are not downloaded again.
+
+### Not supported since the site rebuild
+
+- The Humble Trove (`--trove`) and browser-only asm.js games. The old downloader's endpoints for these no longer exist.
+  Trove will print a message and do nothing.
