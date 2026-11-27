@@ -149,12 +149,12 @@ humble-bundler config init [--path P] [--force]   Write a config file template
 `list` and `show` print plain text, or JSON with `--json`:
 
 ```sh
-humble-bundler list -q python --json
+humble-bundler list -q sample --json
 ```
 
 ```json
 [
-  {"key": "AbCdEfGh1234", "title": "Python Books Bundle"}
+  {"key": "AbCdEfGh1234", "title": "Sample Reading Bundle"}
 ]
 ```
 
@@ -165,14 +165,14 @@ humble-bundler show AbCdEfGh1234 --json
 ```json
 {
   "key": "AbCdEfGh1234",
-  "title": "Python Books Bundle",
+  "title": "Sample Reading Bundle",
   "items": [
     {
       "id": "00000000-0000-4000-2000-000000000001",
-      "title": "Learning Python",
+      "title": "Example Guide",
       "files": [
-        {"name": "learning-python.epub", "format": "epub", "platform": "ebook",
-         "download_key": "learning_python_ebook", "size": 1234567, "md5": "...", "sha1": "..."}
+        {"name": "example-guide.epub", "format": "epub", "platform": "ebook",
+         "download_key": "example_guide_ebook", "size": 1234567, "md5": "...", "sha1": "..."}
       ]
     }
   ]
@@ -241,7 +241,7 @@ export. Only `humblebundle.com` cookies from it are used.
 |---|---|
 | `-s`, `--session-auth` | The session cookie as `ory_session_xxxx=VALUE`. |
 | `-c`, `--cookie-file` | Read the cookie from a file instead. |
-| `-l`, `--library-path` | Folder to download into. Required. |
+| `-l`, `--library-path` | Folder to download into. Required unless the environment or config file sets it. |
 | `-p`, `--platform` | Only these platforms, e.g. `ebook audio`. |
 | `-i`, `--include` | Only these file extensions, e.g. `epub pdf`. |
 | `-e`, `--exclude` | Skip these file extensions. |
@@ -297,22 +297,36 @@ the `command`. You can leave `env` out altogether if everything is in the config
 | Tool | What it does |
 |---|---|
 | `login_status` | Whether the cookie is accepted. Call this first. |
-| `list_bundles(query?, platform?)` | Bundles in the library. `platform` reads each match, so use `query` too. |
-| `get_bundle(key)` | The items of a bundle and their files (name, format, platform, size). |
+| `list_bundles(query?, platform?, refresh?)` | Bundles in the library. `platform` reads each match: add `query`. |
+| `get_bundle(key, refresh?)` | The items of a bundle and their files (name, format, platform, size). |
 | `search_items(query, format?)` | Search item titles, bundle titles and file names across the library. |
 | `download_item(bundle_key, item_id, formats?)` | Download one item. |
 | `download_bundle(key, formats?, platforms?)` | Download one bundle. |
-| `sync_library(formats?, platforms?, dry_run=True, start_at?)` | Download everything. Dry run by default. |
+| `sync_library(formats?, platforms?, dry_run=True, start_at?, restart?)` | Download everything. Dry run by default. |
 
 Downloads always go under the configured library folder, and only plain identifiers are accepted as bundle keys,
 item ids, formats and platforms, so a request cannot reach outside it. Results are short: counts, paths
 relative to the library folder, and any warnings.
 
 Tool calls are synchronous but bounded: each stops after 10 files or 45 seconds (checked between files and
-bundles, so one very large file can run over) and says so in its result, and calling it again carries on where
-it stopped, because files already downloaded are skipped. Humble is asked for one page per bundle, so searching a
-large library or a dry-run `sync_library` can take several calls too. Change the limits with
-`HUMBLE_BUNDLER_MCP_MAX_FILES` and `HUMBLE_BUNDLER_MCP_TIME_BUDGET` (seconds).
+bundles, so one very large file can run over) and says so in its result (`truncated`). The first file of a call is
+always downloaded, so a call always gets somewhere. Files already downloaded are never fetched again.
+
+To get through a big library:
+
+- A real `sync_library(dry_run=false)` remembers where it stopped, for as long as the server keeps running, and
+  the next call with the same `formats` and `platforms` carries on from there (the result's `started_at` says where).
+  `next_start_at` is the first bundle that still has files left or was not looked at yet. A pass that reaches the
+  end starts over from the first bundle on the next call, and `restart=true` does that on request.
+- A dry run, or a call after the server was restarted, does not resume by itself: pass the previous
+  result's `next_start_at` as `start_at`. It is a position in the current library order, so if you buy something
+  in the middle of a pass, a bundle may be looked at twice or, until the next full pass, missed.
+- Humble is asked for one page per bundle, so searching a large library can take several calls too
+  (`search_items` says when it is not `complete`). The library listing and bundle pages are reused for five minutes;
+  `refresh=true` on `list_bundles` or `get_bundle` fetches them again.
+- Only one download runs at a time; a second call while one is running is refused.
+
+Change the limits with `HUMBLE_BUNDLER_MCP_MAX_FILES` and `HUMBLE_BUNDLER_MCP_TIME_BUDGET` (seconds).
 
 
 ## Security
@@ -322,7 +336,10 @@ large library or a dry-run `sync_library` can take several calls too. Change the
   variable.
 - Keep the cookie file and the config file readable only by you (`chmod 600`). The tool warns when they are not.
 - The cookie is only sent to `humblebundle.com`, never to the download servers.
-- The MCP server never takes the cookie as an argument, never returns it, and removes it from error messages.
+- The cookie is checked to be a well formed cookie (no line breaks, spaces or other odd characters) before it is
+  used, and the error for one that is not never repeats it.
+- The MCP server never takes the cookie as an argument, never returns it, and shows the model only its own
+  error messages or the name of the kind of error, never the text of an exception.
   Anything you grant the assistant access to, such as an MCP configuration with the cookie in it, can be read by
   the programs that read that configuration, so a cookie file referenced by path is better than the cookie itself.
 - Log out of Humble in your browser to invalidate the cookie when you are done.

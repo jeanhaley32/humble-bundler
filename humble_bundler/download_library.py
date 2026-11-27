@@ -12,7 +12,9 @@ import json
 import time
 import hashlib
 import logging
+import tempfile
 import datetime
+import threading
 import requests
 from dataclasses import dataclass, field
 
@@ -25,6 +27,7 @@ from .client import (  # noqa: F401  (re-exported for callers and tests)
     _file_name,
     parse_cookie_string,
 )
+from .errors import HumbleError, PathEscapeError, safe_error
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +40,18 @@ DOWNLOADED = "downloaded"
 FAILED = "failed"
 DEFERRED = "deferred"
 
+# One lock for every cache file write in this process; each write is also an
+# atomic rename, so other processes only ever see a whole file
+_CACHE_LOCK = threading.Lock()
+
 
 def ensure_within(root, path):
     """Return `path` if it is `root` or inside it, once symlinks and `..` are
-    resolved. Raises ValueError otherwise."""
+    resolved. Raises PathEscapeError (a ValueError) otherwise."""
     real_root = os.path.realpath(root)
     real_path = os.path.realpath(path)
     if os.path.commonpath([real_root, real_path]) != real_root:
-        raise ValueError("Refusing to use a path outside the library folder")
+        raise PathEscapeError("Refusing to use a path outside the library folder")
     return path
 
 
@@ -65,7 +72,9 @@ class SyncReport:
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     truncated: str = None  # why the run stopped early, if it did
-    next_start_at: int = None  # bundle index to continue from when truncated
+    # The first bundle that still has deferred or unvisited files, as an index
+    # into the library; start again from there when truncated
+    next_start_at: int = None
 
     def count(self, status):
         return sum(1 for f in self.files if f.status == status)
@@ -148,6 +157,8 @@ class DownloadLibrary(HumbleClient):
             time.monotonic() + self.time_budget if self.time_budget else None
         )
         self._downloads_done = 0
+        self._current_index = 0
+        self._first_deferred = None
 
         if self.trove is True:
             logger.error(
@@ -160,28 +171,44 @@ class DownloadLibrary(HumbleClient):
         self.purchase_keys = (
             self.purchase_keys if self.purchase_keys else self._get_purchase_keys()
         )
+        self._first_deferred = None
+        stopped_at = None
         for index, bundle_id in enumerate(self.purchase_keys):
             if index < self.start_at:
                 continue
-            if self._out_of_budget():
-                self.report.next_start_at = index
+            # Every run looks at one bundle at least, so a run always moves on
+            if self.report.bundles_checked and self._out_of_budget():
+                stopped_at = index
                 break
+            self._current_index = index
             try:
                 self.report.bundles_checked += 1
                 self._process_bundle(bundle_id)
-            except (requests.RequestException, SignedUrlError, ValueError) as e:
-                logger.exception("Failed to process bundle {}".format(bundle_id))
+            except (requests.RequestException, HumbleError, ValueError) as e:
+                # No traceback: the text of some errors quotes the request
+                logger.error(
+                    "Failed to process bundle {}: {}".format(bundle_id, safe_error(e))
+                )
                 self.report.errors.append(
                     "bundle {}: {}".format(bundle_id, type(e).__name__)
                 )
+        if self.report.truncated:
+            behind = [i for i in (self._first_deferred, stopped_at) if i is not None]
+            self.report.next_start_at = min(behind) if behind else None
         self.report.warnings = list(self.warnings)
         return self.report
 
-    def _out_of_budget(self):
+    def _out_of_budget(self, in_files=False):
         if self.max_files is not None and self._downloads_done >= self.max_files:
             self.report.truncated = "max_files"
             return True
-        if self._deadline is not None and time.monotonic() >= self._deadline:
+        # The first download of a run is never put off by the clock, so a
+        # slow bundle page cannot stop a run from ever getting anywhere
+        if (
+            self._deadline is not None
+            and time.monotonic() >= self._deadline
+            and (self._downloads_done or not in_files)
+        ):
             self.report.truncated = "time_budget"
             return True
         return False
@@ -209,7 +236,19 @@ class DownloadLibrary(HumbleClient):
 
     def _wanted_files(self, bundle_id, bundle_title, item):
         """List the files of a library item that should be downloaded."""
-        item_title = _clean_name(item.get("title") or "") or item["id"]
+        item_title = _clean_name(item.get("title") or "") or _clean_name(item["id"])
+        item_title = item_title or "item"
+        # Checked before anything is read from disk below
+        try:
+            ensure_within(
+                self.library_path,
+                os.path.join(self.library_path, bundle_title, item_title),
+            )
+        except PathEscapeError:
+            logger.error(
+                "Skipping {}/{}: outside the library".format(bundle_title, item_title)
+            )
+            return []
         downloads = item.get("downloads")
         if not isinstance(downloads, list):
             logger.info(
@@ -336,7 +375,9 @@ class DownloadLibrary(HumbleClient):
 
     def _process_bundle(self, bundle_id):
         library_item, bundle_html = self._get_bundle(bundle_id)
-        bundle_title = _clean_name(library_item.get("title") or "") or bundle_id
+        bundle_title = _clean_name(library_item.get("title") or "") or (
+            _clean_name(bundle_id) or "bundle"
+        )
         logger.info("Checking bundle: " + str(bundle_title))
 
         entitlements = library_item.get("entitlements") or {}
@@ -380,15 +421,21 @@ class DownloadLibrary(HumbleClient):
             if missing and len(item_ids) > 1:
                 try:
                     extra = self._get_signed_urls(bundle_id, bundle_html, [item_id])
-                except (SignedUrlError, requests.RequestException):
-                    logger.exception("Failed to sign urls for item {}".format(item_id))
+                except (SignedUrlError, requests.RequestException) as e:
+                    logger.error(
+                        "Failed to sign urls for item {}: {}".format(
+                            item_id, safe_error(e)
+                        )
+                    )
                     continue
                 for download_key, files in extra.items():
                     signed.setdefault(download_key, {}).update(files)
 
         for wanted in to_download:
-            if self._out_of_budget():
+            if self._out_of_budget(in_files=True):
                 self._record(wanted, DEFERRED, wanted["size"])
+                if self._first_deferred is None:
+                    self._first_deferred = self._current_index
                 continue
             url = signed.get(wanted["download_key"], {}).get(wanted["web_name"])
             if url is None:
@@ -401,8 +448,12 @@ class DownloadLibrary(HumbleClient):
                 continue
             try:
                 done = self._download_wanted(wanted, url)
-            except Exception:
-                logger.exception("Failed to download {}".format(wanted["filename"]))
+            except Exception as e:
+                logger.error(
+                    "Failed to download {}: {}".format(
+                        wanted["filename"], safe_error(e)
+                    )
+                )
                 done = False
             if done:
                 self._downloads_done += 1
@@ -465,18 +516,19 @@ class DownloadLibrary(HumbleClient):
             return
         # Update cache file with newest data so if the script
         # quits it can keep track of the progress
-        # Note: Only safe because of single thread,
-        # need to change if refactor to multi threading
-        os.makedirs(os.path.dirname(self.cache_file) or ".", exist_ok=True)
-        tmp_file = self.cache_file + ".tmp"
-        with open(tmp_file, "w") as outfile:
-            json.dump(
-                self.cache_data,
-                outfile,
-                sort_keys=True,
-                indent=4,
+        with _CACHE_LOCK:
+            directory = os.path.dirname(self.cache_file) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_file = tempfile.mkstemp(
+                dir=directory, prefix=".cache.", suffix=".tmp"
             )
-        os.replace(tmp_file, self.cache_file)
+            try:
+                with os.fdopen(fd, "w") as outfile:
+                    json.dump(self.cache_data, outfile, sort_keys=True, indent=4)
+                os.replace(tmp_file, self.cache_file)
+            except BaseException:
+                self._remove_quietly(tmp_file)
+                raise
 
     def _load_cache_data(self, cache_file):
         try:

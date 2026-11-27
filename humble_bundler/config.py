@@ -14,8 +14,11 @@ cookie given in the same place.
 """
 
 import os
+import re
 import stat
 from dataclasses import dataclass, field
+
+from .errors import ConfigError  # noqa: F401  (re-exported)
 
 try:
     import tomllib
@@ -60,13 +63,9 @@ CONFIG_TEMPLATE = """\
 """
 
 
-class ConfigError(Exception):
-    """The configuration is unusable (bad file, wrong type, missing value)"""
-
-
 @dataclass
 class Settings:
-    cookie: str = None
+    cookie: str = field(default=None, repr=False)
     cookie_file: str = None
     library_path: str = None
     platforms: list = None
@@ -143,16 +142,28 @@ def _path(value, base_dir=None):
     return os.path.abspath(path)
 
 
-def load_config_file(path, warnings):
+def load_config_file(path, warnings, required=False):
     """Read the TOML config file into a dict of validated settings. A missing
-    file is fine and gives an empty dict."""
+    file gives an empty dict, unless it was asked for by name (`required`)."""
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
     except FileNotFoundError:
+        if required:
+            raise ConfigError("Config file {} does not exist".format(path))
         return {}
-    except (tomllib.TOMLDecodeError, OSError) as e:
-        raise ConfigError("Cannot read config file {}: {}".format(path, e))
+    except tomllib.TOMLDecodeError as e:
+        # Only where the problem is, never the text: it may hold a cookie
+        where = re.search(r"\(at [^)]*\)", str(e))
+        raise ConfigError(
+            "Config file {} is not valid TOML {}".format(
+                path, where.group(0) if where else ""
+            ).strip()
+        )
+    except OSError as e:
+        raise ConfigError(
+            "Cannot read config file {}: {}".format(path, e.strerror or "I/O error")
+        )
 
     for key in data:
         if key not in CONFIG_KEYS:
@@ -201,8 +212,11 @@ def resolve(cli=None, env=None, config_path=None):
     cli = {k: v for k, v in (cli or {}).items() if v is not None}
     warnings = []
 
+    # A file named on the command line or in HUMBLE_BUNDLER_CONFIG must exist;
+    # the default location may be missing
+    explicit = bool(config_path or env.get(ENV_CONFIG))
     config_path = config_path or default_config_path(env)
-    from_file = load_config_file(config_path, warnings)
+    from_file = load_config_file(config_path, warnings, required=explicit)
 
     from_cli = {}
     for key in ("cookie", "library_path", "cookie_file"):

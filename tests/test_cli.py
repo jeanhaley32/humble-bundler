@@ -203,3 +203,47 @@ def test_config_init_writes_template(tmp_path, capsys):
     assert run_cli("config", "init") == 1  # will not overwrite
     assert run_cli("config", "init", "--force") == 0
     assert run_cli("config", "init", "--path", str(tmp_path / "other.toml")) == 0
+
+
+def test_explicit_config_that_does_not_exist_is_an_error(fake_humble, caplog):
+    assert (
+        run_cli("list", "--config", "/no/such/config.toml", "-s", SESSION_COOKIE) == 1
+    )
+    assert "does not exist" in caplog.text
+
+
+def test_bad_cookie_is_a_clean_error_without_the_cookie(fake_humble, caplog):
+    assert run_cli("list", "-s", "ory_session_abc=TOPSECRET\nmore") == 1
+    assert (
+        "TOPSECRET" not in caplog.text
+        and "characters that are not allowed" in caplog.text
+    )
+
+
+def test_unexpected_value_errors_show_only_their_kind(fake_humble, caplog, monkeypatch):
+    def boom(self):
+        raise ValueError("Invalid header value b'ory_session_abc=TOPSECRET'")
+
+    monkeypatch.setattr(cli_module.HumbleClient, "library", boom)
+    assert run_cli("list", "-s", SESSION_COOKIE, "--delay", "0") == 1
+    assert (
+        "TOPSECRET" not in caplog.text
+        and "Unexpected error (ValueError)" in caplog.text
+    )
+
+
+def test_download_error_in_the_cookie_file_is_clean(fake_humble, caplog, tmp_path):
+    cookie = tmp_path / "cookie.txt"
+    cookie.write_text("ory_session_abc=TOPSECRET\nother=1\n")
+    os.chmod(cookie, 0o600)
+    assert run_cli("login-check", "-c", str(cookie)) == 1
+    assert "TOPSECRET" not in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_dockerignore_keeps_credentials_out_of_the_image():
+    root = os.path.dirname(os.path.dirname(__file__))
+    with open(os.path.join(root, ".dockerignore")) as f:
+        rules = f.read()
+    for pattern in ("cookie", "config.toml", ".cache.json"):
+        assert pattern in rules

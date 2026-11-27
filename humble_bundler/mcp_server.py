@@ -9,8 +9,14 @@ folder; bundle keys and item ids that are not plain identifiers are refused.
 
 Downloads are synchronous. Each call stops after `max_files` downloads or
 `time_budget` seconds (checked between files and bundles, so one very large
-file can overrun it) and says so in its result; call the tool again to carry
-on, nothing already downloaded is fetched twice.
+file can overrun it) and says so in its result. A real (not dry) sync_library
+then remembers where it stopped, for as long as the server runs, and the next
+call carries on from there; a dry run, or a call after a restart, is given
+`start_at` (the `next_start_at` of the result) to do the same. Files already
+downloaded are never fetched twice.
+
+Nothing that is not written here is ever shown to the model: an error is a
+message of this package or only the name of the kind of error.
 """
 
 import os
@@ -20,12 +26,12 @@ import time
 import asyncio
 import logging
 import functools
-
-import requests
+import threading
 
 from . import config
-from .client import AuthenticationError, HumbleClient, parse_cookie_string
+from .client import HumbleClient, parse_cookie_string
 from .download_library import DownloadLibrary, PRESENT
+from .errors import AuthenticationError, safe_error
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +40,8 @@ ENV_TIME_BUDGET = "HUMBLE_BUNDLER_MCP_TIME_BUDGET"
 DEFAULT_MAX_FILES = 10
 # Some MCP clients give up on a tool call after about a minute
 DEFAULT_TIME_BUDGET = 45.0
+# How long the library listing and bundle pages are reused (seconds)
+DEFAULT_CACHE_TTL = 300.0
 MAX_LISTED_BUNDLES = 200
 MAX_LISTED_FILES = 50
 MAX_SEARCH_HITS = 50
@@ -128,16 +136,23 @@ class HumbleTools:
         time_budget=DEFAULT_TIME_BUDGET,
         client_factory=None,
         downloader_factory=None,
+        cache_ttl=DEFAULT_CACHE_TTL,
     ):
         self.settings = settings
         self.max_files = max_files
         self.time_budget = time_budget
+        self.cache_ttl = cache_ttl
         self._client_factory = client_factory or self._default_client
         self._downloader_factory = downloader_factory or self._default_downloader
         self._secrets = set()
         self._remember_secrets(settings.cookie)
-        self._index = {}  # bundle key -> Bundle with items, for search_items
-        self._library = None
+        self._cache_lock = threading.Lock()
+        self._index = {}  # bundle key -> (when, Bundle with items)
+        self._library = None  # (when, [Bundle])
+        # Only one download at a time: they share the library folder and its
+        # cache file, and the tools run in worker threads
+        self._download_lock = threading.Lock()
+        self._resume = None  # (filters, bundle index) of an unfinished sync
 
     ###
     # Plumbing
@@ -197,20 +212,39 @@ class HumbleTools:
         return client
 
     def _run(self, call):
-        """Run call(), turning failures into ToolErrors with scrubbed text."""
+        """Run call(). Whatever goes wrong, the model gets a ToolError with
+        a message that is safe to show: our own wording, or just the kind of
+        error. Raw exception text can quote the request, cookie included."""
         try:
             return call()
         except ToolError:
             raise
-        except (config.ConfigError, AuthenticationError, ValueError) as e:
-            raise ToolError(self.scrub(e))
-        except requests.RequestException as e:
-            raise ToolError("Request to Humble failed: {}".format(self.scrub(e)))
+        except Exception as e:
+            message = safe_error(e)
+            logger.error("Tool failed: %s", message)
+            raise ToolError(self.scrub(message))
 
-    def _library_bundles(self, client):
-        if self._library is None:
-            self._library = client.library()
-        return self._library
+    def _fresh(self, when):
+        return self.cache_ttl > 0 and time.monotonic() - when < self.cache_ttl
+
+    def _library_bundles(self, client, refresh=False):
+        with self._cache_lock:
+            if refresh:
+                self._library, self._index = None, {}
+            cached = self._library
+        if cached is not None and self._fresh(cached[0]):
+            return cached[1]
+        bundles = client.library()
+        with self._cache_lock:
+            self._library = (time.monotonic(), bundles)
+        return bundles
+
+    def _cached_bundle(self, key):
+        with self._cache_lock:
+            cached = self._index.get(key)
+        if cached is not None and self._fresh(cached[0]):
+            return cached[1]
+        return None
 
     ###
     # Reading
@@ -234,12 +268,17 @@ class HumbleTools:
 
         return self._run(call)
 
-    def list_bundles(self, query=None, platform=None):
+    def list_bundles(
+        self,
+        query: str | None = None,
+        platform: str | None = None,
+        refresh: bool = False,
+    ):
         """The bundles in the library, optionally filtered."""
 
         def call():
             client = self._client()
-            bundles = self._library_bundles(client)
+            bundles = self._library_bundles(client, refresh)
             total = len(bundles)
             if query:
                 needle = query.lower()
@@ -269,26 +308,29 @@ class HumbleTools:
 
         return self._run(call)
 
-    def _bundle(self, client, key):
-        if key not in self._index:
-            self._index[key] = client.bundle(key)
-        return self._index[key]
+    def _bundle(self, client, key, refresh=False):
+        bundle = None if refresh else self._cached_bundle(key)
+        if bundle is None:
+            bundle = client.bundle(key)
+            with self._cache_lock:
+                self._index[key] = (time.monotonic(), bundle)
+        return bundle
 
     def _platforms_of(self, client, key):
         return {
             f.platform.lower() for i in self._bundle(client, key).items for f in i.files
         }
 
-    def get_bundle(self, key):
+    def get_bundle(self, key: str, refresh: bool = False):
         """One bundle with its items and files."""
 
         def call():
             _identifier(key, "key")
-            return _bundle_view(self._bundle(self._client(), key))
+            return _bundle_view(self._bundle(self._client(), key, refresh))
 
         return self._run(call)
 
-    def search_items(self, query, format=None):
+    def search_items(self, query: str, format: str | None = None):
         """Search item titles and file names across the library."""
 
         def call():
@@ -302,7 +344,10 @@ class HumbleTools:
             searched = 0
             hits = []
             for bundle in bundles:
-                if bundle.key not in self._index and time.monotonic() >= deadline:
+                if (
+                    self._cached_bundle(bundle.key) is None
+                    and time.monotonic() >= deadline
+                ):
                     break
                 full = self._bundle(client, bundle.key)
                 searched += 1
@@ -352,15 +397,23 @@ class HumbleTools:
         self.settings.require_library()
         options.setdefault("ext_include", self.settings.formats)
         options.setdefault("platform_include", self.settings.platforms)
-        downloader = self._downloader_factory(
-            self.settings,
-            dry_run=dry_run,
-            max_files=self.max_files,
-            time_budget=self.time_budget,
-            **options,
-        )
-        self._remember_client(downloader)
-        return self._summary(downloader.start(), dry_run)
+        if not self._download_lock.acquire(blocking=False):
+            raise ToolError(
+                "Another download is still running. Wait for it to finish, "
+                "then call again."
+            )
+        try:
+            downloader = self._downloader_factory(
+                self.settings,
+                dry_run=dry_run,
+                max_files=self.max_files,
+                time_budget=self.time_budget,
+                **options,
+            )
+            self._remember_client(downloader)
+            return self._summary(downloader.start(), dry_run)
+        finally:
+            self._download_lock.release()
 
     def _summary(self, report, dry_run):
         listed = [f for f in report.files if f.status != PRESENT]
@@ -397,7 +450,9 @@ class HumbleTools:
             entry["update"] = True
         return entry
 
-    def download_item(self, bundle_key, item_id, formats=None):
+    def download_item(
+        self, bundle_key: str, item_id: str, formats: list[str] | None = None
+    ):
         """Download one item of a bundle into the library folder."""
 
         def call():
@@ -410,7 +465,12 @@ class HumbleTools:
 
         return self._run(call)
 
-    def download_bundle(self, key, formats=None, platforms=None):
+    def download_bundle(
+        self,
+        key: str,
+        formats: list[str] | None = None,
+        platforms: list[str] | None = None,
+    ):
         """Download every wanted file of one bundle."""
 
         def call():
@@ -424,18 +484,44 @@ class HumbleTools:
 
         return self._run(call)
 
-    def sync_library(self, formats=None, platforms=None, dry_run=True, start_at=0):
+    def sync_library(
+        self,
+        formats: list[str] | None = None,
+        platforms: list[str] | None = None,
+        dry_run: bool = True,
+        start_at: int = 0,
+        restart: bool = False,
+    ):
         """Download the whole library; a dry run by default."""
 
         def call():
-            options = {"start_at": start_at}
             if not isinstance(start_at, int) or start_at < 0:
                 raise ToolError("start_at must be a non-negative integer")
+            options = {}
             if formats is not None:
                 options["ext_include"] = _words(formats, "formats")
             if platforms is not None:
                 options["platform_include"] = _words(platforms, "platforms")
-            return self._download(dry_run=bool(dry_run), **options)
+            filters = (
+                tuple(sorted(options.get("ext_include", self.settings.formats) or ())),
+                tuple(
+                    sorted(
+                        options.get("platform_include", self.settings.platforms) or ()
+                    )
+                ),
+            )
+            first = start_at
+            # A real run carries on where the last one stopped (same filters)
+            if not dry_run and not start_at and not restart:
+                if self._resume and self._resume[0] == filters:
+                    first = self._resume[1]
+            result = self._download(dry_run=bool(dry_run), start_at=first, **options)
+            if not dry_run:
+                at = result.get("next_start_at")
+                self._resume = None if at is None else (filters, at)
+            if first:
+                result["started_at"] = first
+            return result
 
         return self._run(call)
 
@@ -481,8 +567,10 @@ TOOL_DESCRIPTIONS = {
         "`platforms`. `dry_run` defaults to true: it only reports what would "
         "be downloaded, so show that to the user and only then call again "
         "with dry_run=false. Each call is bounded; when the result has "
-        "`truncated`, call again (pass `next_start_at` as `start_at` for a "
-        "dry run)."
+        "`truncated`, call again: a real run carries on from where it "
+        "stopped (the result's `started_at` says where), a dry run needs "
+        "`start_at` set to the result's `next_start_at`. `restart` makes a "
+        "real run begin at the first bundle again."
     ),
 }
 

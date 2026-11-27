@@ -338,3 +338,35 @@ def standard_site():
         ],
     )
     return site
+
+
+def many_bundles_site(count):
+    """A site with `count` bundles of one item and one file each."""
+    site = FakeSite()
+    keys = [make_id("1000", n) for n in range(count)]
+    site.library_pages[1] = library_html(keys)
+    for n, key in enumerate(keys):
+        site.add_bundle(
+            key,
+            "Bundle {}".format(n),
+            [
+                (
+                    make_id("2000", n),
+                    "Item {}".format(n),
+                    "ebook",
+                    "key{}".format(n),
+                    {"file{}.pdf".format(n): b"content %d" % n},
+                )
+            ],
+        )
+    return site
+
+
+class FakeClock:
+    """A clock that only moves when told to."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now

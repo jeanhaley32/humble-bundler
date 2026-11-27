@@ -335,3 +335,287 @@ def test_package_exports_the_public_names():
     for name in humble_bundler.__all__:
         assert hasattr(humble_bundler, name)
     assert humble_bundler.Downloader is humble_bundler.DownloadLibrary
+
+
+###
+# Cookies are validated without echoing them
+###
+BAD_COOKIES = [
+    "ory_session_abc=TOPSECRETVALUE123\nother=1",
+    "ory_session_abc=TOPSECRET\r\nX-Injected: 1",
+    "ory_session_abc=TOP SECRET",
+    "ory_session_abc=TOP\x00SECRET",
+    "ory_session_abc=TOP\x7fSECRET",
+    "ory_session_abc=TOP,SECRET",
+    'ory_session_abc=TOP"SECRET',
+    "ory session=TOPSECRET",
+    "ory_session_abc=TOP\\SECRET",
+]
+
+
+@pytest.mark.parametrize("raw", BAD_COOKIES)
+def test_parse_cookie_string_rejects_what_is_not_a_cookie(raw):
+    with pytest.raises(AuthenticationError) as e:
+        parse_cookie_string(raw)
+    assert "TOPSECRET" not in str(e.value)
+    assert "ory_session_abc" not in str(e.value)
+
+
+@pytest.mark.parametrize("raw", BAD_COOKIES)
+def test_client_refuses_a_bad_cookie_string(raw):
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie=raw)
+    assert "TOPSECRET" not in str(e.value)
+
+
+def test_well_formed_cookies_still_parse():
+    assert parse_cookie_string('a=1; b="x=y=="; c=') == [
+        ("a", "1"),
+        ("b", '"x=y=="'),
+        ("c", ""),
+    ]
+    assert parse_cookie_string("ory_session_x=A-b_c.d~e%3D|!#$&'*+")
+
+
+def test_two_line_raw_cookie_file_is_rejected_without_echo(tmp_path):
+    cookie_file = tmp_path / "cookie.txt"
+    cookie_file.write_text("ory_session_abc=TOPSECRETVALUE123\nother=1\n")
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie_file=str(cookie_file))
+    assert "TOPSECRET" not in str(e.value)
+
+
+def test_one_line_raw_cookie_file_with_a_newline_at_the_end_works(tmp_path):
+    cookie_file = tmp_path / "cookie.txt"
+    cookie_file.write_text("ory_session_abc=VALUE\n")
+    client = HumbleClient(cookie_file=str(cookie_file))
+    assert [c.name for c in client.session.cookies] == ["ory_session_abc"]
+
+
+def test_malformed_netscape_file_is_rejected_without_echo(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".humblebundle.com\tTRUE\t/\tTRUE\t0\tory_session_abc\tTOPSECRETVALUE\n"
+        "this line is TOPSECRET garbage\n"
+    )
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie_file=str(cookie_file))
+    assert "TOPSECRET" not in str(e.value)
+    assert "cookies.txt" not in str(e.value)
+
+
+def test_netscape_cookie_with_control_characters_is_rejected(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".humblebundle.com\tTRUE\t/\tTRUE\t0\tory_session_abc\tTOP\x01SECRET\n"
+    )
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie_file=str(cookie_file))
+    assert "TOP" not in str(e.value)
+
+
+def test_binary_and_missing_cookie_files_do_not_echo_anything(tmp_path):
+    binary = tmp_path / "cookie.bin"
+    binary.write_bytes(b"\xff\xfe TOPSECRET \x00")
+    for path in (binary, tmp_path / "missing.txt"):
+        with pytest.raises(AuthenticationError) as e:
+            HumbleClient(cookie_file=str(path))
+        assert "TOPSECRET" not in str(e.value) and str(tmp_path) not in str(e.value)
+
+
+def test_errors_are_humble_errors_with_safe_messages():
+    from humble_bundler.errors import HumbleError, safe_error
+
+    assert issubclass(AuthenticationError, HumbleError)
+    assert safe_error(AuthenticationError("fine")) == "fine"
+    assert safe_error(ValueError("TOPSECRET")) == "Unexpected error (ValueError)"
+    assert safe_error(OSError(2, "TOPSECRET")) == "Unexpected error (FileNotFoundError)"
+
+
+###
+# Names that are not safe on every platform
+###
+def test_file_names_split_on_both_kinds_of_separator():
+    from humble_bundler.client import _file_name
+
+    assert _file_name("..\\..\\evil.pdf") == "evil.pdf"
+    assert _file_name("a/b\\c/d.pdf?x=1") == "d.pdf"
+    assert _file_name("dir\\") is None
+    assert _file_name("..\\") is None
+    assert _file_name("bad\x00name.pdf") is None
+
+
+@pytest.mark.parametrize("name", ["CON", "nul.txt", "Com1.pdf", "LPT9", "aux.tar.gz"])
+def test_reserved_device_names_are_prefixed(name):
+    from humble_bundler.client import _clean_name, _file_name
+
+    assert _file_name("dir/" + name) == "_" + name
+    assert _clean_name(name) == "_" + name
+
+
+def test_trailing_dots_and_spaces_are_removed():
+    from humble_bundler.client import _clean_name, _file_name
+
+    assert _file_name("book.pdf. . ") == "book.pdf"
+    assert _file_name("...") is None
+    assert _clean_name("name . ") == "name"
+    assert _clean_name("..") == ""
+    assert _clean_name("Console Games") == "Console Games"
+
+
+###
+# Writing a download
+###
+def test_download_refuses_to_write_through_a_symlink(tmp_path, site):
+    c = new_client(site)
+    url = c.signed_urls(BUNDLE_B, [ITEM_B1])["book_two_ebook"]["book-two.pdf"]
+    target = tmp_path / "victim.txt"
+    target.write_text("keep me")
+    dest = tmp_path / "out.pdf"
+    os.symlink(target, str(dest) + ".part")
+    assert c.download_file(url, str(dest)) is None
+    assert target.read_text() == "keep me"
+    assert not dest.exists()
+
+
+###
+# next_start_at, and not logging what an error quotes
+###
+def test_next_start_at_is_the_first_bundle_with_deferred_files(tmp_path, site):
+    report = new_downloader(tmp_path, site, max_files=1).start()
+    # the first bundle still has two files to go, so it is not skipped
+    assert report.next_start_at == 0
+    report = new_downloader(tmp_path, site, max_files=3).start()
+    assert report.truncated is None or report.next_start_at is not None
+
+
+def test_next_start_at_is_the_first_unvisited_bundle_when_nothing_was_deferred(
+    tmp_path,
+):
+    site = fakes.many_bundles_site(4)
+    report = new_downloader(tmp_path, site, max_files=2).start()
+    assert report.count(DOWNLOADED) == 2
+    assert report.truncated == "max_files"
+    assert report.next_start_at == 2
+    again = new_downloader(tmp_path, site, max_files=2, start_at=2).start()
+    assert again.count(DOWNLOADED) == 2 and again.truncated is None
+
+
+def test_a_run_always_makes_progress_even_when_the_clock_is_against_it(
+    tmp_path, monkeypatch
+):
+    site = fakes.many_bundles_site(5)
+    clock = fakes.FakeClock()
+    monkeypatch.setattr("humble_bundler.download_library.time", clock)
+    original = Downloader._get_bundle
+
+    def slow(self, key):
+        clock.now += 100  # every bundle page alone is over the budget
+        return original(self, key)
+
+    monkeypatch.setattr(Downloader, "_get_bundle", slow)
+    position, seen = 0, []
+    for _ in range(12):
+        report = new_downloader(
+            tmp_path, site, time_budget=1, start_at=position
+        ).start()
+        seen.append(position)
+        if report.next_start_at is None:
+            break
+        assert report.next_start_at >= position
+        position = report.next_start_at
+    assert report.next_start_at is None
+    files = [n for _, _, names in os.walk(tmp_path) for n in names]
+    assert len([n for n in files if n.endswith(".pdf")]) == 5
+    assert seen == sorted(seen)
+
+
+def test_bundle_failure_logs_no_traceback_and_no_secret(
+    tmp_path, site, caplog, monkeypatch
+):
+    def boom(self, key):
+        raise ValueError("Invalid header value b'ory_session_abc=TOPSECRET'")
+
+    caplog.set_level("DEBUG")
+    monkeypatch.setattr(Downloader, "_get_bundle", boom)
+    report = new_downloader(tmp_path, site, dry_run=True).start()
+    assert report.errors
+    assert "TOPSECRET" not in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "Unexpected error (ValueError)" in caplog.text
+
+
+###
+# Folder names and paths
+###
+def test_empty_titles_fall_back_to_cleaned_ids(tmp_path, site):
+    key = fakes.make_id("1000", 8)
+    site.library_pages[1] = fakes.library_html([key])
+    site.add_bundle(
+        key, "", [(fakes.make_id("2000", 8), "", "ebook", "k", {"a.pdf": PDF})]
+    )
+    report = new_downloader(tmp_path, site).start()
+    assert report.count(DOWNLOADED) == 1
+    assert report.files[0].file.split(os.sep)[0] == key
+
+
+def test_hostile_ids_cannot_make_a_folder_outside_the_library(tmp_path, site):
+    # -k takes whatever the user types; an empty title makes it the folder name
+    bad = "../../outside"
+    site.bundles[bad] = site.bundles[BUNDLE_B]
+    d = new_downloader(tmp_path, site, purchase_keys=[bad], dry_run=True)
+    report = d.start()
+    assert not (tmp_path / "outside").exists()
+    for f in report.files:
+        assert ".." not in f.file.split(os.sep)
+
+
+def test_paths_are_checked_before_any_file_is_read(tmp_path, site, monkeypatch):
+    lib = tmp_path / "lib"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "book-two.pdf").write_bytes(PDF + b"2")
+    lib.mkdir()
+    # the bundle folder is a symlink out of the library
+    os.symlink(outside, lib / "Synthetic Bundle B")
+    read = []
+    original = Downloader._file_hash
+    monkeypatch.setattr(
+        Downloader,
+        "_file_hash",
+        lambda self, path, alg: read.append(path) or original(self, path, alg),
+    )
+    (outside / "Book Two").mkdir()
+    (outside / "Book Two" / "book-two.pdf").write_bytes(PDF + b"2")
+    report = new_downloader(tmp_path, site, purchase_keys=[BUNDLE_B]).start()
+    assert read == []
+    assert report.files == []
+    assert site.cdn_requests() == []
+
+
+def test_cache_file_writes_are_atomic_and_leave_no_temp_files(tmp_path, site):
+    new_downloader(tmp_path, site).start()
+    names = os.listdir(tmp_path / "lib")
+    assert ".cache.json" in names and not [n for n in names if n.endswith(".tmp")]
+
+
+def test_concurrent_cache_writes_leave_one_valid_file(tmp_path, site):
+    import json
+    import threading
+
+    d = new_downloader(tmp_path, site)
+
+    def write(n):
+        for i in range(25):
+            d._update_cache_data("k{}:{}".format(n, i), {"md5": "x" * 32})
+
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    data = json.loads((tmp_path / "lib" / ".cache.json").read_text())
+    assert len(data) == 100
+    assert not [n for n in os.listdir(tmp_path / "lib") if n.endswith(".tmp")]

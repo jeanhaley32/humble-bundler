@@ -14,12 +14,20 @@ import json
 import time
 import hashlib
 import logging
+import warnings
 import requests
 import http.cookiejar
 from dataclasses import dataclass, field, asdict
 from urllib.parse import urljoin
 
 from . import rsc
+from .errors import (  # noqa: F401  (re-exported)
+    AuthenticationError,
+    BundleNotFoundError,
+    PathEscapeError,
+    SignedUrlError,
+    safe_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,14 +41,6 @@ SIGNED_URLS_ACTION = "getSignedUrlsForEntitlements"
 # Safety net for the defensive library pagination
 MAX_LIBRARY_PAGES = 50
 RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
-
-
-class AuthenticationError(Exception):
-    """The cookies are missing, malformed, or the session is not logged in"""
-
-
-class SignedUrlError(Exception):
-    """The signed url server action failed or returned something unexpected"""
 
 
 ###
@@ -85,6 +85,20 @@ class Bundle:
         return asdict(self)
 
 
+# Names Windows will not create as files or folders, with or without extension
+_RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", re.I)
+_PATH_SEPARATORS = re.compile(r"[\\/]")
+
+
+def _safe_component(name):
+    """Make one file or folder name safe on every platform: no trailing dots
+    or spaces and no reserved device names. May return an empty string."""
+    name = name.strip().rstrip(" .")
+    if _RESERVED_NAME.fullmatch(name):
+        name = "_" + name
+    return name
+
+
 def _clean_name(dirty_str):
     allowed_chars = (" ", "_", ".", "-", "[", "]")
     clean = []
@@ -92,12 +106,19 @@ def _clean_name(dirty_str):
         if c.isalpha() or c.isdigit() or c in allowed_chars:
             clean.append(c)
 
-    return "".join(clean).strip().rstrip(".")
+    return _safe_component("".join(clean))
 
 
 def _file_name(web_name):
-    """The bare file name of a catalog url, or None if there is none."""
-    name = web_name.split("?")[0].split("/")[-1].strip()
+    """The bare file name of a catalog url, or None if there is none. Both
+    kinds of path separator are honoured, so no name can climb out of its
+    folder on any platform."""
+    name = _PATH_SEPARATORS.split(web_name.split("?")[0])[-1]
+    if "\x00" in name:
+        return None
+    if os.name == "nt":
+        name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
+    name = _safe_component(name)
     if name in ("", ".", ".."):
         return None
     return name
@@ -143,6 +164,25 @@ def _is_humble_domain(domain):
     return domain == HUMBLE_DOMAIN or domain.endswith("." + HUMBLE_DOMAIN)
 
 
+# RFC 6265: a cookie name is a token, a value is cookie-octets (optionally
+# in double quotes). Nothing outside that, such as a line break, is accepted:
+# http.client would reject it with an error that quotes the whole header.
+_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_COOKIE_OCTETS = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*"
+_COOKIE_VALUE = re.compile(r'"{0}"|{0}'.format(_COOKIE_OCTETS))
+
+
+def check_cookie(name, value):
+    """Raise AuthenticationError unless this is a well formed cookie. The
+    message never repeats what was given: it may be the secret itself."""
+    if not (_COOKIE_NAME.fullmatch(name) and _COOKIE_VALUE.fullmatch(value)):
+        raise AuthenticationError(
+            "The cookie has characters that are not allowed in a cookie, such "
+            "as a line break or a space. Copy it again as one line, "
+            "name=value, e.g. 'ory_session_xxxx=VALUE'"
+        )
+
+
 def parse_cookie_string(raw):
     """Parse a raw cookie string like "name=value; name2=value2" into a list
     of (name, value) pairs. A leading "Cookie:" header name is tolerated."""
@@ -162,7 +202,9 @@ def parse_cookie_string(raw):
                 "The cookie is not in the form name=value. Pass the full "
                 "ory_session cookie, e.g. 'ory_session_xxxx=VALUE'"
             )
-        pairs.append((name, value.strip()))
+        value = value.strip()
+        check_cookie(name, value)
+        pairs.append((name, value))
     return pairs
 
 
@@ -242,29 +284,43 @@ class HumbleClient:
         if not pairs:
             raise AuthenticationError("No cookies were given")
         for name, value in pairs:
+            check_cookie(name, value)
             self.session.cookies.set_cookie(_humble_cookie(name, value))
 
     def _load_cookie_file(self, cookie_path):
         try:
             cookie_jar = http.cookiejar.MozillaCookieJar(cookie_path)
-            cookie_jar.load(ignore_discard=True, ignore_expires=True)
+            with warnings.catch_warnings():
+                # cookiejar prints a traceback for a line it cannot read
+                warnings.simplefilter("ignore")
+                cookie_jar.load(ignore_discard=True, ignore_expires=True)
         except http.cookiejar.LoadError:
-            # Not a Netscape file, treat it as a raw "name=value; ..." string
-            with open(cookie_path, "r") as f:
-                self._set_cookies(parse_cookie_string(f.read()))
+            # Not a Netscape file, treat it as a raw "name=value; ..." string.
+            # LoadError is not passed on: it quotes the offending line.
+            self._set_cookies(parse_cookie_string(self._read_cookie_text(cookie_path)))
             return
+        except (OSError, ValueError):
+            raise AuthenticationError("The cookie file could not be read")
 
         kept = 0
         for cookie in cookie_jar:
             if _is_humble_domain(cookie.domain):
+                check_cookie(cookie.name, cookie.value or "")
                 self.session.cookies.set_cookie(cookie)
                 kept += 1
             else:
                 logger.debug("Ignoring cookie for {}".format(cookie.domain))
         if kept == 0:
             raise AuthenticationError(
-                "No {} cookies found in {}".format(HUMBLE_DOMAIN, cookie_path)
+                "No {} cookies found in the cookie file".format(HUMBLE_DOMAIN)
             )
+
+    def _read_cookie_text(self, cookie_path):
+        try:
+            with open(cookie_path, "r") as f:
+                return f.read()
+        except (OSError, ValueError):
+            raise AuthenticationError("The cookie file could not be read")
 
     def login_state(self):
         """True if Humble says the session is logged in, False if it says it
@@ -406,7 +462,9 @@ class HumbleClient:
             if isinstance(library_item, dict):
                 self._page_cache = (bundle_id, html)
                 return library_item, html
-        raise ValueError("Bundle page for {} has no library item".format(bundle_id))
+        raise BundleNotFoundError(
+            "Bundle page for {} has no library item".format(bundle_id)
+        )
 
     def bundle(self, key):
         """One bundle with its items and their files. `key` is the last part
@@ -542,7 +600,7 @@ class HumbleClient:
                 self._remove_quietly(part_file)
                 if isinstance(e, KeyboardInterrupt):
                     sys.exit()
-                retryable = not (
+                retryable = not isinstance(e, PathEscapeError) and not (
                     isinstance(e, requests.HTTPError)
                     and e.response is not None
                     and e.response.status_code < 500
@@ -590,7 +648,7 @@ class HumbleClient:
             if product_r.headers.get("content-encoding"):
                 total_length = None
             dl = 0
-            with open(part_file, "wb") as outfile:
+            with self._open_part_file(part_file) as outfile:
                 for data in product_r.iter_content(chunk_size=65536):
                     dl += len(data)
                     outfile.write(data)
@@ -620,6 +678,19 @@ class HumbleClient:
 
         self._compare_with_catalog(wanted, actual)
         return actual
+
+    def _open_part_file(self, part_file):
+        """Open the file a download is written to, refusing to write through a
+        symlink that was left (or planted) where the file should go."""
+        if os.path.islink(part_file):
+            raise PathEscapeError("Refusing to write through a symlink")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            return os.fdopen(os.open(part_file, flags, 0o666), "wb")
+        except OSError:
+            if os.path.islink(part_file):
+                raise PathEscapeError("Refusing to write through a symlink")
+            raise
 
     def _compare_with_catalog(self, wanted, actual):
         if wanted is None:

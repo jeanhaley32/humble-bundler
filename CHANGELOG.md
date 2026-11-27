@@ -25,7 +25,17 @@ working the way 0.5.0 did, but the names changed, so this is a major release.
 - Optional MCP server, `humble-bundler-mcp` (`pip install 'humble-bundler[mcp]'`), with tools to check the login,
   list and search the library, and download items, bundles or everything (a dry run by default). The cookie is
   never a tool argument or part of a result, downloads stay inside the library folder, and each call is bounded
-- The error for a malformed cookie no longer repeats the text it was given
+- The cookie must be a well formed cookie (RFC 6265: no line breaks, spaces or control characters), whether it
+  comes from a string, a raw cookie file or a Netscape file. The error for one that is not never repeats it, and
+  errors shown to the MCP client are our own messages or only the name of the kind of error
+- Bundle failures are logged without a traceback. File and folder names are made safe on Windows too (both
+  path separators, reserved names such as `CON`, trailing dots and spaces), titles and ids are cleaned before they
+  become folder names, folders are checked to be inside the library before anything is read, and a `.part` file
+  that is a symlink is refused
+- An explicit `--config` path (or `HUMBLE_BUNDLER_CONFIG`) that does not exist is an error
+- MCP: tool arguments have real types in the schema (`dry_run` is a boolean, `start_at` an integer, lists are
+  arrays), `sync_library` resumes a real run where it stopped, `next_start_at` is the first bundle with files
+  left, one download runs at a time, and the library listing is cached for five minutes (`refresh`)
 - Logging is configured when the command runs rather than when the module is imported. `HUMBLE_BUNDLER_LOGLEVEL`
   is the new name of `HBD_LOGLEVEL`, which still works
 

@@ -7,7 +7,8 @@ import argparse
 import requests
 
 from . import config
-from .client import AuthenticationError, HumbleClient
+from .client import HumbleClient
+from .errors import HumbleError, safe_error
 from .download_library import DownloadLibrary
 
 logger = logging.getLogger(__name__)
@@ -71,8 +72,9 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="humble-bundler",
         description=(
-            "Browse and download your Humble Bundle library. Running it "
-            "without a command is the same as `download`."
+            "Browse and download your Humble Bundle library. Options given "
+            "without a command, as in `humble-bundler -l DIR -c FILE`, mean "
+            "`download`."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="command")
@@ -208,11 +210,15 @@ def cli(argv=None):
     _setup_logging()
     try:
         sys.exit(_dispatch(cli_args) or 0)
-    except (AuthenticationError, config.ConfigError) as e:
+    except HumbleError as e:
         logger.critical(str(e))
         sys.exit(1)
-    except requests.RequestException as e:
-        logger.critical("Request to Humble failed: {}".format(e))
+    except OSError as e:
+        logger.critical("{}: {}".format(type(e).__name__, e.strerror or "I/O error"))
+        sys.exit(1)
+    except (requests.RequestException, ValueError) as e:
+        # Not the text of the error: it can quote the request, cookie included
+        logger.critical(safe_error(e))
         sys.exit(1)
 
 

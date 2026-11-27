@@ -4,7 +4,7 @@ import stat
 import pytest
 
 from humble_bundler import config
-from humble_bundler.config import ConfigError, resolve
+from humble_bundler.config import ConfigError, Settings, resolve
 
 SECRET = "ory_session_synthetic=SYNTHETIC-VALUE"
 
@@ -33,7 +33,7 @@ def test_config_env_var_picks_the_file(tmp_path):
 
 
 def test_no_sources_gives_defaults_and_requirements_fail(tmp_path):
-    s = resolve({}, env={}, config_path=str(tmp_path / "missing.toml"))
+    s = resolve({}, env={"XDG_CONFIG_HOME": str(tmp_path / "none")})
     assert s.delay == 1.0
     assert s.cookie is None and s.cookie_file is None and s.library_path is None
     with pytest.raises(ConfigError):
@@ -105,11 +105,11 @@ def test_raw_cookie_in_private_config_file_does_not_warn(tmp_path):
 
 def test_loose_cookie_file_warns(tmp_path):
     cookie = write(tmp_path / "cookie.txt", SECRET, mode=0o640)
-    s = resolve({"cookie_file": cookie}, env={}, config_path=str(tmp_path / "n.toml"))
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "none")}
+    s = resolve({"cookie_file": cookie}, env=env)
     assert len(s.warnings) == 1 and "cookie.txt" in s.warnings[0]
     os.chmod(cookie, 0o600)
-    s = resolve({"cookie_file": cookie}, env={}, config_path=str(tmp_path / "n.toml"))
-    assert s.warnings == []
+    assert resolve({"cookie_file": cookie}, env=env).warnings == []
 
 
 def test_unknown_key_warns(tmp_path):
@@ -134,8 +134,9 @@ def test_bad_config_file_raises(tmp_path, text):
         resolve({}, env={}, config_path=cfg)
 
 
-def test_platforms_from_flag_accept_comma_strings():
-    s = resolve({"platforms": "ebook,audio"}, env={}, config_path="/nope")
+def test_platforms_from_flag_accept_comma_strings(tmp_path):
+    env = {"XDG_CONFIG_HOME": str(tmp_path / "none")}
+    s = resolve({"platforms": "ebook,audio"}, env=env)
     assert s.platforms == ["ebook", "audio"]
 
 
@@ -161,3 +162,27 @@ def test_template_is_valid_when_uncommented(tmp_path):
     s = resolve({}, env={}, config_path=cfg)
     assert s.platforms == ["ebook"] and s.formats == ["epub", "pdf"]
     assert s.delay == 1.0 and s.cookie_file and s.library_path
+
+
+def test_explicit_config_path_must_exist(tmp_path):
+    missing = str(tmp_path / "missing.toml")
+    with pytest.raises(ConfigError, match="does not exist"):
+        resolve({}, env={}, config_path=missing)
+    with pytest.raises(ConfigError, match="does not exist"):
+        resolve({}, env={config.ENV_CONFIG: missing})
+
+
+def test_missing_default_config_is_fine(tmp_path):
+    s = resolve({}, env={"XDG_CONFIG_HOME": str(tmp_path / "none")})
+    assert s.library_path is None
+
+
+def test_toml_error_does_not_quote_the_file(tmp_path):
+    cfg = write(tmp_path / "c.toml", 'cookie = "TOPSECRETVALUE\n')
+    with pytest.raises(ConfigError) as e:
+        resolve({}, env={}, config_path=cfg)
+    assert "TOPSECRETVALUE" not in str(e.value)
+
+
+def test_settings_repr_hides_the_cookie():
+    assert "TOPSECRET" not in repr(Settings(cookie="a=TOPSECRET"))
