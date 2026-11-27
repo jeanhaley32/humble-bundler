@@ -291,3 +291,50 @@ def attach(dl, site):
     for session in (dl.session, dl.public_session):
         session.mount("https://", site)
     return site
+
+
+SESSION_COOKIE = "ory_session_synthetic=SYNTHETIC-VALUE%3D%3D"
+
+BUNDLE_A = make_id("1000", 1)
+BUNDLE_B = make_id("1000", 2)
+ITEM_A1 = make_id("2000", 1)
+ITEM_A2 = make_id("2000", 2)
+ITEM_B1 = make_id("2000", 3)
+
+PDF = b"%PDF synthetic pdf bytes" * 50
+EPUB = b"PK synthetic epub bytes" * 40
+MP3 = b"ID3 synthetic audio bytes" * 60
+
+
+def standard_site():
+    """The synthetic site most tests run against: two bundles, three items."""
+    site = FakeSite()
+    site.library_pages[1] = library_html([BUNDLE_A, BUNDLE_B])
+    site.add_bundle(
+        BUNDLE_A,
+        "Synthetic: Bundle A",
+        [
+            (
+                ITEM_A1,
+                "Book One",
+                "ebook",
+                "book_one_ebook",
+                {"book-one.pdf": PDF, "book-one.epub": EPUB},
+            ),
+            (ITEM_A2, "Album", "audio", "album_audio", {"album.mp3": MP3}),
+        ],
+    )
+    site.add_bundle(
+        BUNDLE_B,
+        "Synthetic Bundle B",
+        [
+            (
+                ITEM_B1,
+                "Book Two",
+                "ebook",
+                "book_two_ebook",
+                {"book-two.pdf": PDF + b"2"},
+            )
+        ],
+    )
+    return site
