@@ -12,7 +12,8 @@ import json
 import time
 import hashlib
 import logging
-import tempfile
+import stat
+import secrets
 import datetime
 import threading
 import requests
@@ -75,6 +76,8 @@ class SyncReport:
     # The first bundle that still has deferred or unvisited files, as an index
     # into the library; start again from there when truncated
     next_start_at: int = None
+    next_start_key: str = None  # the key of that bundle, which does not shift
+    started_at: int = 0  # the bundle index this run began at
 
     def count(self, status):
         return sum(1 for f in self.files if f.status == status)
@@ -109,6 +112,7 @@ class DownloadLibrary(HumbleClient):
         max_files=None,
         time_budget=None,
         start_at=0,
+        start_key=None,
     ):
         super().__init__(
             cookie=cookie_auth,
@@ -144,6 +148,9 @@ class DownloadLibrary(HumbleClient):
         self.max_files = max_files
         self.time_budget = time_budget
         self.start_at = start_at
+        # Begin at this bundle, wherever it is in the library now. Wins over
+        # start_at, which is a position and shifts when the library does
+        self.start_key = start_key
 
         self.cache_file = os.path.join(self.library_path, ".cache.json")
         self.cache_data = {}
@@ -173,8 +180,10 @@ class DownloadLibrary(HumbleClient):
         )
         self._first_deferred = None
         stopped_at = None
+        first = self._first_index()
+        self.report.started_at = first
         for index, bundle_id in enumerate(self.purchase_keys):
-            if index < self.start_at:
+            if index < first:
                 continue
             # Every run looks at one bundle at least, so a run always moves on
             if self.report.bundles_checked and self._out_of_budget():
@@ -194,9 +203,23 @@ class DownloadLibrary(HumbleClient):
                 )
         if self.report.truncated:
             behind = [i for i in (self._first_deferred, stopped_at) if i is not None]
-            self.report.next_start_at = min(behind) if behind else None
+            if behind:
+                self.report.next_start_at = min(behind)
+                self.report.next_start_key = self.purchase_keys[min(behind)]
         self.report.warnings = list(self.warnings)
         return self.report
+
+    def _first_index(self):
+        if not self.start_key:
+            return self.start_at
+        try:
+            return list(self.purchase_keys).index(self.start_key)
+        except ValueError:
+            self.warnings.append(
+                "The bundle to carry on from is no longer in the library, so "
+                "this run started from the first bundle"
+            )
+            return 0
 
     def _out_of_budget(self, in_files=False):
         if self.max_files is not None and self._downloads_done >= self.max_files:
@@ -519,11 +542,21 @@ class DownloadLibrary(HumbleClient):
         with _CACHE_LOCK:
             directory = os.path.dirname(self.cache_file) or "."
             os.makedirs(directory, exist_ok=True)
-            fd, tmp_file = tempfile.mkstemp(
-                dir=directory, prefix=".cache.", suffix=".tmp"
+            # The mode of the file being replaced is kept; a new file gets
+            # the mode any new file would (0o666 less the umask, which the
+            # OS applies)
+            try:
+                mode = stat.S_IMODE(os.stat(self.cache_file).st_mode)
+            except OSError:
+                mode = None
+            tmp_file = os.path.join(
+                directory, ".cache.{}.tmp".format(secrets.token_hex(8))
             )
+            fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             try:
                 with os.fdopen(fd, "w") as outfile:
+                    if mode is not None and hasattr(os, "fchmod"):
+                        os.fchmod(outfile.fileno(), mode)
                     json.dump(self.cache_data, outfile, sort_keys=True, indent=4)
                 os.replace(tmp_file, self.cache_file)
             except BaseException:

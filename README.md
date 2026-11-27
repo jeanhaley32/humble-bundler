@@ -314,17 +314,23 @@ always downloaded, so a call always gets somewhere. Files already downloaded are
 
 To get through a big library:
 
-- A real `sync_library(dry_run=false)` remembers where it stopped, for as long as the server keeps running, and
-  the next call with the same `formats` and `platforms` carries on from there (the result's `started_at` says where).
+- A real `sync_library(dry_run=false)` remembers which bundle it stopped at, for as long as the server keeps
+  running, and the next call with the same `formats` and `platforms` carries on from there (the result's
+  `started_at` says where). It remembers the bundle itself, not a position, so a purchase made in between does not
+  move it; if that bundle has left the library the run starts over and says so in `warnings`.
   `next_start_at` is the first bundle that still has files left or was not looked at yet. A pass that reaches the
-  end starts over from the first bundle on the next call, and `restart=true` does that on request.
+  end starts over from the first bundle on the next call, and `restart=true` does that on request. A bundle bought
+  during a pass may be missed until the next full pass.
 - A dry run, or a call after the server was restarted, does not resume by itself: pass the previous
-  result's `next_start_at` as `start_at`. It is a position in the current library order, so if you buy something
-  in the middle of a pass, a bundle may be looked at twice or, until the next full pass, missed.
+  result's `next_start_at` as `start_at`. That one is a position in the current library order, so it can be off by
+  a bundle if the library changed in between.
 - Humble is asked for one page per bundle, so searching a large library can take several calls too
   (`search_items` says when it is not `complete`). The library listing and bundle pages are reused for five minutes;
   `refresh=true` on `list_bundles` or `get_bundle` fetches them again.
-- Only one download runs at a time; a second call while one is running is refused.
+- Only one download runs at a time; a second call while one is running is refused. This holds inside one server
+  only. A command line run at the same time as the MCP server, or two servers, each keep their own copy of the
+  `.cache.json` and write the whole file, so one can overwrite the other's entries. Nothing is lost on disk: the
+  next run notices the files that are there and records them again. Avoid running both on one folder at once.
 
 Change the limits with `HUMBLE_BUNDLER_MCP_MAX_FILES` and `HUMBLE_BUNDLER_MCP_TIME_BUDGET` (seconds).
 

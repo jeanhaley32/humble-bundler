@@ -619,3 +619,115 @@ def test_concurrent_cache_writes_leave_one_valid_file(tmp_path, site):
     data = json.loads((tmp_path / "lib" / ".cache.json").read_text())
     assert len(data) == 100
     assert not [n for n in os.listdir(tmp_path / "lib") if n.endswith(".tmp")]
+
+
+###
+# Netscape files: only the login cookie has to be well formed
+###
+def test_netscape_export_with_json_prefs_next_to_a_good_session_cookie(
+    tmp_path, caplog
+):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".humblebundle.com\tTRUE\t/\tTRUE\t0\tory_session_synthetic\tGOODVALUE\n"
+        '.humblebundle.com\tTRUE\t/\tTRUE\t0\tprefs\t{"a":1,"b":2}\n'
+    )
+    client = HumbleClient(cookie_file=str(cookie_file))
+    assert [c.name for c in client.session.cookies] == ["ory_session_synthetic"]
+    assert "prefs" in caplog.text
+    assert '"a":1' not in caplog.text and "GOODVALUE" not in caplog.text
+
+
+def test_a_bad_session_cookie_in_a_netscape_file_is_still_refused(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".humblebundle.com\tTRUE\t/\tTRUE\t0\tory_session_abc\tTOP SECRET\n"
+    )
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie_file=str(cookie_file))
+    assert "TOP" not in str(e.value) and "cookie file" in str(e.value)
+
+
+def test_netscape_file_of_only_bad_cookies_has_nothing_usable(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        '.humblebundle.com\tTRUE\t/\tTRUE\t0\tprefs\t{"a":1}\n'
+    )
+    with pytest.raises(AuthenticationError, match="No humblebundle.com cookies"):
+        HumbleClient(cookie_file=str(cookie_file))
+
+
+def test_file_errors_do_not_tell_you_to_copy_it_again():
+    with pytest.raises(AuthenticationError) as e:
+        parse_cookie_string("a=1\nb=2", from_file=True)
+    assert "Copy it again" not in str(e.value) and "file" in str(e.value)
+    with pytest.raises(AuthenticationError) as e:
+        parse_cookie_string("a=1\nb=2")
+    assert "Copy it again" in str(e.value)
+
+
+def test_two_line_raw_cookie_file_message_is_about_the_file(tmp_path):
+    cookie_file = tmp_path / "cookie.txt"
+    cookie_file.write_text("ory_session_abc=TOPSECRET\nother=1\n")
+    with pytest.raises(AuthenticationError) as e:
+        HumbleClient(cookie_file=str(cookie_file))
+    assert "Copy it again" not in str(e.value)
+
+
+###
+# The cache file keeps its mode
+###
+def test_cache_file_keeps_its_mode_on_rewrite(tmp_path, site):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    cache = lib / ".cache.json"
+    cache.write_text("{}")
+    for mode in (0o644, 0o600):
+        os.chmod(cache, mode)
+        new_downloader(tmp_path, site, purchase_keys=[BUNDLE_B]).start()
+        os.remove(lib / "Synthetic Bundle B" / "Book Two" / "book-two.pdf")
+        assert (cache.stat().st_mode & 0o777) == mode
+        cache.write_text("{}")
+
+
+def test_a_new_cache_file_gets_the_usual_mode(tmp_path, site):
+    old = os.umask(0o027)
+    try:
+        new_downloader(tmp_path, site, purchase_keys=[BUNDLE_B]).start()
+    finally:
+        os.umask(old)
+    mode = (tmp_path / "lib" / ".cache.json").stat().st_mode & 0o777
+    assert mode == 0o666 & ~0o027
+
+
+###
+# Starting from a bundle key
+###
+def test_start_key_follows_the_bundle_when_the_library_shifts(tmp_path):
+    site = fakes.many_bundles_site(4)
+    keys = [fakes.make_id("1000", n) for n in range(4)]
+    first = new_downloader(tmp_path, site, max_files=2).start()
+    assert first.next_start_key == keys[2]
+    # something new is bought and lands first, moving every index up by one
+    new_key = fakes.make_id("1000", 9)
+    site.add_bundle(
+        new_key,
+        "Bundle new",
+        [(fakes.make_id("2000", 9), "Item new", "ebook", "keynew", {"new.pdf": b"n"})],
+    )
+    site.library_pages[1] = fakes.library_html([new_key] + keys)
+    rest = new_downloader(tmp_path, site, start_key=keys[2]).start()
+    assert rest.started_at == 3  # an index would have said 2
+    names = sorted(f.file.split(os.sep)[-1] for f in rest.files)
+    assert names == ["file2.pdf", "file3.pdf"]
+    assert rest.warnings == []
+
+
+def test_start_key_that_left_the_library_starts_over_with_a_warning(tmp_path):
+    site = fakes.many_bundles_site(3)
+    report = new_downloader(tmp_path, site, start_key="gone", dry_run=True).start()
+    assert report.started_at == 0 and report.bundles_checked == 3
+    assert any("no longer in the library" in w for w in report.warnings)

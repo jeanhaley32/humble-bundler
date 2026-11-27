@@ -32,6 +32,11 @@ working the way 0.5.0 did, but the names changed, so this is a major release.
   path separators, reserved names such as `CON`, trailing dots and spaces), titles and ids are cleaned before they
   become folder names, folders are checked to be inside the library before anything is read, and a `.part` file
   that is a symlink is refused
+- A Netscape cookie export may hold cookies that are not well formed (site preferences with JSON in them are
+  common): only the `ory_session_*` cookie has to be, the others are skipped with their names logged
+- `.cache.json` keeps its file mode when it is rewritten (a new one gets the mode any new file would, 0666 less
+  the umask)
+- `sync_library` resumes by bundle key rather than by position, so purchases made meanwhile do not move it
 - An explicit `--config` path (or `HUMBLE_BUNDLER_CONFIG`) that does not exist is an error
 - MCP: tool arguments have real types in the schema (`dry_run` is a boolean, `start_at` an integer, lists are
   arrays), `sync_library` resumes a real run where it stopped, `next_start_at` is the first bundle with files

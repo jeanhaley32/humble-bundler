@@ -689,3 +689,41 @@ def test_bundle_pages_expire_too(tmp_path, monkeypatch):
     now[0] += tools.cache_ttl + 1
     tools.get_bundle("k-one")
     assert client.calls.count(("bundle", "k-one")) == 3
+
+
+def test_resume_survives_a_purchase_landing_at_the_front(tmp_path, monkeypatch):
+    from tests import fakes
+
+    site = fakes.many_bundles_site(4)
+    keys = [fakes.make_id("1000", n) for n in range(4)]
+    patch_client(monkeypatch, site)
+    tools = HumbleTools(settings_for(tmp_path), max_files=2)
+    first = tools.sync_library(dry_run=False)
+    assert first["next_start_at"] == 2 and first["next_start_key"] == keys[2]
+    new_key = fakes.make_id("1000", 9)
+    site.add_bundle(
+        new_key,
+        "Bundle new",
+        [(fakes.make_id("2000", 9), "Item new", "ebook", "keynew", {"new.pdf": b"n"})],
+    )
+    site.library_pages[1] = fakes.library_html([new_key] + keys)
+    second = tools.sync_library(dry_run=False)
+    assert second["started_at"] == 3
+    assert sorted(f["path"].split(os.sep)[-1] for f in second["files"]) == [
+        "file2.pdf",
+        "file3.pdf",
+    ]
+
+
+def test_resume_key_that_vanished_starts_over_and_says_so(tmp_path, monkeypatch):
+    from tests import fakes
+
+    site = fakes.many_bundles_site(4)
+    patch_client(monkeypatch, site)
+    tools = HumbleTools(settings_for(tmp_path), max_files=2)
+    tools.sync_library(dry_run=False)
+    keys = [fakes.make_id("1000", n) for n in (0, 1, 3)]
+    site.library_pages[1] = fakes.library_html(keys)
+    again = tools.sync_library(dry_run=False)
+    assert "started_at" not in again
+    assert "no longer in the library" in again["warnings"][0]

@@ -10,10 +10,10 @@ folder; bundle keys and item ids that are not plain identifiers are refused.
 Downloads are synchronous. Each call stops after `max_files` downloads or
 `time_budget` seconds (checked between files and bundles, so one very large
 file can overrun it) and says so in its result. A real (not dry) sync_library
-then remembers where it stopped, for as long as the server runs, and the next
-call carries on from there; a dry run, or a call after a restart, is given
-`start_at` (the `next_start_at` of the result) to do the same. Files already
-downloaded are never fetched twice.
+then remembers the key of the bundle it stopped at, for as long as the server
+runs, and the next call carries on from there; a dry run, or a call after a
+restart, is given `start_at` (the `next_start_at` of the result) to do the
+same. Files already downloaded are never fetched twice.
 
 Nothing that is not written here is ever shown to the model: an error is a
 message of this package or only the name of the kind of error.
@@ -152,7 +152,7 @@ class HumbleTools:
         # Only one download at a time: they share the library folder and its
         # cache file, and the tools run in worker threads
         self._download_lock = threading.Lock()
-        self._resume = None  # (filters, bundle index) of an unfinished sync
+        self._resume = None  # (filters, bundle key) of an unfinished sync
 
     ###
     # Plumbing
@@ -438,6 +438,9 @@ class HumbleTools:
             )
             if report.next_start_at is not None:
                 result["next_start_at"] = report.next_start_at
+                result["next_start_key"] = report.next_start_key
+        if report.started_at:
+            result["started_at"] = report.started_at
         if not report.files and not report.errors and "note" not in result:
             result["note"] = "No matching files. Check the key, item id and filters."
         return result
@@ -510,17 +513,15 @@ class HumbleTools:
                     )
                 ),
             )
-            first = start_at
-            # A real run carries on where the last one stopped (same filters)
+            # A real run carries on where the last one stopped (same filters),
+            # by bundle key, so purchases made meanwhile do not move it
             if not dry_run and not start_at and not restart:
                 if self._resume and self._resume[0] == filters:
-                    first = self._resume[1]
-            result = self._download(dry_run=bool(dry_run), start_at=first, **options)
+                    options["start_key"] = self._resume[1]
+            result = self._download(dry_run=bool(dry_run), start_at=start_at, **options)
             if not dry_run:
-                at = result.get("next_start_at")
-                self._resume = None if at is None else (filters, at)
-            if first:
-                result["started_at"] = first
+                key = result.get("next_start_key")
+                self._resume = None if key is None else (filters, key)
             return result
 
         return self._run(call)

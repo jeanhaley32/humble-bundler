@@ -37,6 +37,7 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0 "
     "humble-bundler"
 )
+SESSION_COOKIE_PREFIX = "ory_session_"
 SIGNED_URLS_ACTION = "getSignedUrlsForEntitlements"
 # Safety net for the defensive library pagination
 MAX_LIBRARY_PAGES = 50
@@ -172,20 +173,33 @@ _COOKIE_OCTETS = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*"
 _COOKIE_VALUE = re.compile(r'"{0}"|{0}'.format(_COOKIE_OCTETS))
 
 
-def check_cookie(name, value):
+def is_valid_cookie(name, value):
+    return bool(_COOKIE_NAME.fullmatch(name) and _COOKIE_VALUE.fullmatch(value))
+
+
+def check_cookie(name, value, from_file=False):
     """Raise AuthenticationError unless this is a well formed cookie. The
     message never repeats what was given: it may be the secret itself."""
-    if not (_COOKIE_NAME.fullmatch(name) and _COOKIE_VALUE.fullmatch(value)):
+    if is_valid_cookie(name, value):
+        return
+    if from_file:
         raise AuthenticationError(
-            "The cookie has characters that are not allowed in a cookie, such "
-            "as a line break or a space. Copy it again as one line, "
-            "name=value, e.g. 'ory_session_xxxx=VALUE'"
+            "The cookie file has a cookie with characters that are not "
+            "allowed in a cookie, such as a line break or a space. The file "
+            "must hold the cookie on one line as name=value, or be a "
+            "Netscape cookie export"
         )
+    raise AuthenticationError(
+        "The cookie has characters that are not allowed in a cookie, such "
+        "as a line break or a space. Copy it again as one line, "
+        "name=value, e.g. 'ory_session_xxxx=VALUE'"
+    )
 
 
-def parse_cookie_string(raw):
+def parse_cookie_string(raw, from_file=False):
     """Parse a raw cookie string like "name=value; name2=value2" into a list
-    of (name, value) pairs. A leading "Cookie:" header name is tolerated."""
+    of (name, value) pairs. A leading "Cookie:" header name is tolerated.
+    `from_file` only changes the wording of the errors."""
     raw = raw.strip()
     if raw.lower().startswith("cookie:"):
         raw = raw[len("cookie:") :]
@@ -203,7 +217,7 @@ def parse_cookie_string(raw):
                 "ory_session cookie, e.g. 'ory_session_xxxx=VALUE'"
             )
         value = value.strip()
-        check_cookie(name, value)
+        check_cookie(name, value, from_file)
         pairs.append((name, value))
     return pairs
 
@@ -280,11 +294,11 @@ class HumbleClient:
     ###
     # Auth
     ###
-    def _set_cookies(self, pairs):
+    def _set_cookies(self, pairs, from_file=False):
         if not pairs:
             raise AuthenticationError("No cookies were given")
         for name, value in pairs:
-            check_cookie(name, value)
+            check_cookie(name, value, from_file)
             self.session.cookies.set_cookie(_humble_cookie(name, value))
 
     def _load_cookie_file(self, cookie_path):
@@ -297,7 +311,8 @@ class HumbleClient:
         except http.cookiejar.LoadError:
             # Not a Netscape file, treat it as a raw "name=value; ..." string.
             # LoadError is not passed on: it quotes the offending line.
-            self._set_cookies(parse_cookie_string(self._read_cookie_text(cookie_path)))
+            text = self._read_cookie_text(cookie_path)
+            self._set_cookies(parse_cookie_string(text, from_file=True), from_file=True)
             return
         except (OSError, ValueError):
             raise AuthenticationError("The cookie file could not be read")
@@ -305,7 +320,18 @@ class HumbleClient:
         kept = 0
         for cookie in cookie_jar:
             if _is_humble_domain(cookie.domain):
-                check_cookie(cookie.name, cookie.value or "")
+                value = cookie.value or ""
+                if cookie.name.startswith(SESSION_COOKIE_PREFIX):
+                    # The login itself has to be usable
+                    check_cookie(cookie.name, value, from_file=True)
+                elif not is_valid_cookie(cookie.name, value):
+                    # A browser export holds all sorts of other cookies (site
+                    # preferences with JSON in them...): leave those out
+                    logger.warning(
+                        "Skipping the cookie {} from the cookie file: it is "
+                        "not a well formed cookie".format(ascii(cookie.name))
+                    )
+                    continue
                 self.session.cookies.set_cookie(cookie)
                 kept += 1
             else:
