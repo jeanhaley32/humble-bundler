@@ -18,7 +18,7 @@ BASE_URL = "https://www.humblebundle.com"
 HUMBLE_DOMAIN = "humblebundle.com"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0 "
-    "humblebundle-downloader"
+    "humble-bundler"
 )
 SIGNED_URLS_ACTION = "getSignedUrlsForEntitlements"
 # Safety net for the defensive library pagination

@@ -1,5 +1,5 @@
 import pytest
-from humblebundle_downloader.cli import parse_args
+from humble_bundler.cli import parse_args
 
 
 def test_old_action_format():

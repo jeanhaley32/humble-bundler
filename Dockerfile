@@ -1,11 +1,9 @@
-FROM python:3.10-slim
-
-RUN pip install poetry
+FROM python:3.12-slim
 
 WORKDIR /app
 
 COPY . .
 
-RUN poetry config virtualenvs.create false && poetry install --only main
+RUN pip install --no-cache-dir .
 
-ENTRYPOINT ["hbd"]
+ENTRYPOINT ["humble-bundler"]

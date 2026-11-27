@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from humblebundle_downloader import download_library
-from humblebundle_downloader.download_library import (
+from humble_bundler import download_library
+from humble_bundler.download_library import (
     AuthenticationError,
     DownloadLibrary,
     parse_cookie_string,

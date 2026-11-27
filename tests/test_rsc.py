@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from humblebundle_downloader import rsc
+from humble_bundler import rsc
 from tests.fakes import flight_html
 
 
