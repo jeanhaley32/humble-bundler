@@ -1,6 +1,35 @@
 # Change log
 
 
+## 1.0.0
+
+humble-bundler becomes a reusable client with a command line and an optional MCP server. The program keeps
+working the way 0.5.0 did, but the names changed, so this is a major release.
+
+- Renamed: the package is `humble_bundler`, the distribution `humble-bundler`, and the command `humble-bundler`.
+  `hbd` stays as an alias
+- Packaging moved from poetry to a standard `pyproject.toml` (hatchling), so `pip` and `pipx` can install it
+  straight from git. `poetry.lock` is gone and the unused `parsel` dependency was dropped
+- New `humble_bundler.client.HumbleClient`: `is_logged_in()`, `library()`, `bundle(key)`, `signed_urls()` and
+  `download_file()`, with small `Bundle`/`Item`/`File` dataclasses. It has no command line in it. The sync logic
+  stays in `DownloadLibrary` (also `Downloader`), which now returns a `SyncReport` of what it did and takes
+  `dry_run`, `item_ids`, `max_files`, `time_budget` and `start_at`
+- Commands: `list`, `show`, `download`, `login-check` and `config init`. `list` and `show` take `--json`.
+  Options without a command still mean `download`. The word `download` used to raise a deprecation error and is
+  now a real command
+- Configuration: flags, then `HUMBLE_BUNDLER_COOKIE`, `HUMBLE_BUNDLER_COOKIE_FILE` and `HUMBLE_BUNDLER_LIBRARY`,
+  then `$XDG_CONFIG_HOME/humble-bundler/config.toml`. `-l`, `-c` and `-s` are no longer required flags, because the
+  values can come from there. A cookie in a config file or a cookie file that other users can read gives a warning
+- `--delay` has no default on the command line any more; the default of 1 second is applied after the config
+  file is read
+- Optional MCP server, `humble-bundler-mcp` (`pip install 'humble-bundler[mcp]'`), with tools to check the login,
+  list and search the library, and download items, bundles or everything (a dry run by default). The cookie is
+  never a tool argument or part of a result, downloads stay inside the library folder, and each call is bounded
+- The error for a malformed cookie no longer repeats the text it was given
+- Logging is configured when the command runs rather than when the module is imported. `HUMBLE_BUNDLER_LOGLEVEL`
+  is the new name of `HBD_LOGLEVEL`, which still works
+
+
 ## 0.5.0
 
 Support the rebuilt Humble Bundle site. The old API (`/api/v1/order`, `/api/v1/user/download/sign`)

@@ -327,3 +327,11 @@ def test_hostile_titles_stay_inside_the_library(tmp_path, site):
         for name in names:
             assert str(tmp_path / "lib") in dirpath or name == ".cache.json"
     assert not (tmp_path / "escape").exists()
+
+
+def test_package_exports_the_public_names():
+    import humble_bundler
+
+    for name in humble_bundler.__all__:
+        assert hasattr(humble_bundler, name)
+    assert humble_bundler.Downloader is humble_bundler.DownloadLibrary
