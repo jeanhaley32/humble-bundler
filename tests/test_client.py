@@ -731,3 +731,72 @@ def test_start_key_that_left_the_library_starts_over_with_a_warning(tmp_path):
     report = new_downloader(tmp_path, site, start_key="gone", dry_run=True).start()
     assert report.started_at == 0 and report.bundles_checked == 3
     assert any("no longer in the library" in w for w in report.warnings)
+
+
+def test_base64_catalog_checksums_match(tmp_path, site):
+    # Humble's catalog gives some checksums base64 encoded rather than hex.
+    import base64
+
+    c = new_client(site)
+    url = c.signed_urls(BUNDLE_B, [ITEM_B1])["book_two_ebook"]["book-two.pdf"]
+    dest = tmp_path / "book-two.pdf"
+    got = c.download_file(url, str(dest))
+    as_b64 = {
+        algorithm: base64.b64encode(bytes.fromhex(got[algorithm])).decode()
+        for algorithm in ("md5", "sha1")
+    }
+    wanted = File(name="book-two.pdf", format="pdf", platform="ebook", **as_b64)
+    c2 = new_client(site, strict_checksums=True)
+    assert c2.download_file(url, str(tmp_path / "again.pdf"), expected=wanted)
+    assert c2.warnings == []
+
+
+def test_base64_catalog_checksum_mismatch_is_still_caught(tmp_path, site):
+    import base64
+
+    c = new_client(site)
+    url = c.signed_urls(BUNDLE_B, [ITEM_B1])["book_two_ebook"]["book-two.pdf"]
+    stale = File(
+        name="book-two.pdf",
+        format="pdf",
+        platform="ebook",
+        md5=base64.b64encode(b"\0" * 16).decode(),
+    )
+    assert c.download_file(url, str(tmp_path / "f.pdf"), expected=stale)
+    assert len(c.warnings) == 1 and "md5" in c.warnings[0]
+
+
+def test_parse_bundle_skips_undefined_downloads():
+    # The RSC payload encodes a missing list as the string "$undefined".
+    from humble_bundler.client import parse_bundle
+
+    library_item = {
+        "productEntitlementId": "k",
+        "title": "Bundle",
+        "entitlements": {
+            "downloads": [
+                {"id": "a", "title": "Key only", "downloads": "$undefined"},
+                {
+                    "id": "b",
+                    "title": "Book",
+                    "downloads": [
+                        "$undefined",
+                        {"platform": "ebook", "downloadStruct": "$undefined"},
+                        {
+                            "platform": "ebook",
+                            "key": "dl",
+                            "downloadStruct": [
+                                "$undefined",
+                                {"url": {"web": "book.epub"}, "fileSize": 3},
+                            ],
+                        },
+                    ],
+                },
+            ]
+        },
+    }
+    bundle = parse_bundle(library_item)
+    assert [i.id for i in bundle.items] == ["a", "b"]
+    assert bundle.items[0].files == []
+    assert [f.name for f in bundle.items[1].files] == ["book.epub"]
+    assert parse_bundle({"title": "x", "entitlements": "$undefined"}).items == []
