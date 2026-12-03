@@ -8,6 +8,9 @@ syncs a whole library to a folder).
 """
 
 import os
+import base64
+import binascii
+import string
 import re
 import sys
 import json
@@ -129,18 +132,32 @@ def _extension(filename):
     return filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
 
+def _as_list(value):
+    """`value` if it is a list, else an empty list. The RSC payload encodes a
+    missing value as the string "$undefined", which must not be iterated."""
+    return value if isinstance(value, list) else []
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
 def parse_bundle(library_item):
     """Build a Bundle (with its items and files) from the `userLibraryItem`
     data of a bundle page."""
     key = library_item.get("productEntitlementId") or library_item.get("id") or ""
     bundle = Bundle(key=key, title=library_item.get("title") or "")
-    entitlements = library_item.get("entitlements") or {}
-    for raw_item in entitlements.get("downloads") or []:
+    entitlements = _as_dict(library_item.get("entitlements"))
+    for raw_item in _as_list(entitlements.get("downloads")):
         if not isinstance(raw_item, dict) or not raw_item.get("id"):
             continue
         item = Item(id=raw_item["id"], title=raw_item.get("title") or "")
-        for download in raw_item.get("downloads") or []:
-            for struct in download.get("downloadStruct") or []:
+        for download in _as_list(raw_item.get("downloads")):
+            if not isinstance(download, dict):
+                continue
+            for struct in _as_list(download.get("downloadStruct")):
+                if not isinstance(struct, dict):
+                    continue
                 name = _file_name((struct.get("url") or {}).get("web") or "")
                 if name is None:
                     continue
@@ -242,6 +259,23 @@ def _humble_cookie(name, value):
         path="/",
         secure=True,
     )
+
+
+def _catalog_digest(value, algorithm):
+    """A catalog checksum as lowercase hex, or None if it is not one. Humble's
+    catalog gives some checksums as hex and others base64 encoded, so a value
+    that is not hex of the right length is decoded as base64."""
+    if not isinstance(value, str) or not value:
+        return None
+    length = hashlib.new(algorithm).digest_size
+    value = value.strip()
+    if len(value) == length * 2 and all(c in string.hexdigits for c in value):
+        return value.lower()
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw.hex() if len(raw) == length else None
 
 
 class HumbleClient:
@@ -725,7 +759,8 @@ class HumbleClient:
             wanted = {**asdict(wanted), "filename": wanted.name}
         mismatches = []
         for algorithm in ("md5", "sha1"):
-            if wanted.get(algorithm) and wanted[algorithm].lower() != actual[algorithm]:
+            expected = _catalog_digest(wanted.get(algorithm), algorithm)
+            if expected and expected != actual[algorithm]:
                 mismatches.append(
                     "{} (catalog {}, file {})".format(
                         algorithm, wanted[algorithm], actual[algorithm]

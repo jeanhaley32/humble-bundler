@@ -281,6 +281,8 @@ class DownloadLibrary(HumbleClient):
 
         wanted = []
         for download in downloads:
+            if not isinstance(download, dict):
+                continue
             platform = download.get("platform", "")
             if self._should_download_platform(platform) is False:
                 logger.info(
@@ -290,7 +292,10 @@ class DownloadLibrary(HumbleClient):
                 )
                 continue
 
-            for file_struct in download.get("downloadStruct") or []:
+            structs = download.get("downloadStruct")
+            for file_struct in structs if isinstance(structs, list) else []:
+                if not isinstance(file_struct, dict):
+                    continue
                 urls = file_struct.get("url") or {}
                 kinds = ["web"] + (["bittorrent"] if self.torrents else [])
                 if not any(urls.get(kind) for kind in kinds):
@@ -403,7 +408,9 @@ class DownloadLibrary(HumbleClient):
         )
         logger.info("Checking bundle: " + str(bundle_title))
 
-        entitlements = library_item.get("entitlements") or {}
+        entitlements = library_item.get("entitlements")
+        if not isinstance(entitlements, dict):
+            return
         items = entitlements.get("downloads")
         if not isinstance(items, list):
             return
