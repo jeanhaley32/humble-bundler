@@ -139,8 +139,15 @@ def parse_bundle(library_item):
         if not isinstance(raw_item, dict) or not raw_item.get("id"):
             continue
         item = Item(id=raw_item["id"], title=raw_item.get("title") or "")
-        for download in raw_item.get("downloads") or []:
-            for struct in download.get("downloadStruct") or []:
+        downloads = raw_item.get("downloads")
+        # Next.js sends "$undefined" for items without files (keys, app-only).
+        for download in downloads if isinstance(downloads, list) else []:
+            if not isinstance(download, dict):
+                continue
+            structs = download.get("downloadStruct")
+            for struct in structs if isinstance(structs, list) else []:
+                if not isinstance(struct, dict):
+                    continue
                 name = _file_name((struct.get("url") or {}).get("web") or "")
                 if name is None:
                     continue

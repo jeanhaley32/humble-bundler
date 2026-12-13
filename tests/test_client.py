@@ -7,6 +7,7 @@ from humble_bundler.client import (
     Bundle,
     File,
     HumbleClient,
+    parse_bundle,
     parse_cookie_string,
 )
 from humble_bundler.download_library import (
@@ -731,3 +732,23 @@ def test_start_key_that_left_the_library_starts_over_with_a_warning(tmp_path):
     report = new_downloader(tmp_path, site, start_key="gone", dry_run=True).start()
     assert report.started_at == 0 and report.bundles_checked == 3
     assert any("no longer in the library" in w for w in report.warnings)
+
+
+def test_items_without_files_are_skipped_not_fatal():
+    """Humble's Next.js pages send "$undefined" where an item has no files,
+    e.g. app-only or key-only items. They must not break the whole bundle."""
+    items = [
+        fakes.make_item(
+            ITEM_A1, "App Only", "android", "app_only", {}, downloads="$undefined"
+        ),
+        fakes.make_item(
+            ITEM_A2, "Game", "android", "game_android", {"game.apk": b"apk"}
+        ),
+    ]
+    items[1]["downloads"].append({"platform": "audio", "downloadStruct": "$undefined"})
+    bundle = parse_bundle(
+        {"id": BUNDLE_A, "title": "T", "entitlements": {"downloads": items}}
+    )
+    assert [i.title for i in bundle.items] == ["App Only", "Game"]
+    assert bundle.items[0].files == []
+    assert [f.name for f in bundle.items[1].files] == ["game.apk"]
